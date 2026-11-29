@@ -1,0 +1,8 @@
+[package]
+name = "fwasm"
+version.workspace = true
+edition.workspace = true
+description = "WebAssembly / WASI backend + browser JS bundle"
+
+[dependencies]
+forth-core = { path = "../forth-core" }
