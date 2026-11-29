@@ -1,0 +1,8 @@
+[package]
+name = "fdbg"
+version.workspace = true
+edition.workspace = true
+description = "Time-traveling interactive debugger"
+
+[dependencies]
+forth-core = { path = "../forth-core" }

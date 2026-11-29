@@ -1,0 +1,18 @@
+[package]
+name = "dtests"
+version.workspace = true
+edition.workspace = true
+description = "Differential test harness: every backend vs finterp"
+
+[dependencies]
+forth-core = { path = "../forth-core" }
+fvm = { path = "../fvm" }
+f2c = { path = "../f2c" }
+fwasm = { path = "../fwasm" }
+fjit = { path = "../fjit" }
+fnative = { path = "../fnative" }
+wasmtime = { version = ">=24", optional = true }
+
+[features]
+default = []
+wasmtime = ["dep:wasmtime"]
