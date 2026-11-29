@@ -24,16 +24,15 @@
 //! in **rsi**; all other die-tails need nothing.
 
 use super::{helpers, rtoff, Emitter, Os, PatchKind, PatchTarget, Target};
-use forth_core::ir::limits;
 use forth_core::ir::{Inst, Program};
 
 // Registers: encoding numbers 0..15 (rax=0, rcx=1, rdx=2, rbx=3, rsp=4,
 // rbp=5, rsi=6, rdi=7, r8..r15=8..15). NOTE: several helpers below take the
 // REX-decoded 0..7 slot of these numbers (rex2/rr mask with &7), so only the
 // low 3 bits are significant there — but REX emission tests `>= 8`, and the
-// indexed-RAM forms below REQUIRE the true 0-based encoding (r13=5, r14=6).
-// The old values (13/14 for r13/r14) silently produced wrong SIB indexes
-// and wrong register moves — keep these exact.
+// indexed-RAM forms below REQUIRE the true 0-based encoding (r13=5, r14=6
+// via R13_IDX/R14_IDX). The old values (13/14 for r13/r14) silently produced
+// wrong SIB indexes and wrong register moves — keep these exact.
 const RAX: u8 = 0;
 const RCX: u8 = 1;
 const RDX: u8 = 2;
@@ -42,11 +41,10 @@ const RDI: u8 = 7;
 const R8: u8 = 8;
 const R9: u8 = 9;
 const R12: u8 = 12;
-/// r13/r14 as 0..7 REX-decoded slot numbers (13&7=5, 14&7=6) for SIB
-/// index/base fields where the REX bits are emitted explicitly.
+/// r13's 0..7 REX-decoded slot number (13&7=5) for SIB index/base fields
+/// where the REX bits are emitted explicitly; r14 needs only its plain
+/// encoding number (used in `cmp_rr`/register loads).
 const R13_IDX: u8 = 5; // = 13 & 7 (r13, with REX.B)
-const R14_IDX: u8 = 6; // = 14 & 7 (r14, with REX.X/B)
-const R13: u8 = 13;
 const R14: u8 = 14;
 const R15: u8 = 15;
 
@@ -406,10 +404,13 @@ fn emit_inst(
             call_label(e, *callee as u32);
         }
         Inst::Ret => {
-            if w == 0 && pc + 1 == body.len() {
-                // Entry word's trailing Ret: skip the -1 sentinel pushed by
-                // the entry stub, then return to the trampoline through the
-                // hardware return address beneath it.
+            if w == 0 {
+                // Word 0 is `(main)`, which nothing ever calls: every Ret
+                // in it executes at top level, where the -1 sentinel sits on
+                // top of the return address. Skip the sentinel and return
+                // to the container through the hardware return address
+                // beneath it — exactly the engine's "Ret popped the
+                // sentinel, program over".
                 e.u8(0x48); // add rsp, 8
                 e.u8(0x83);
                 e.u8(0xC4);
@@ -614,13 +615,15 @@ fn dpush_reg(e: &mut Emitter, reg: u8, d: &Dies) {
     add_imm8(e, R15, 8);
 }
 
-/// Return-stack pop precondition (underflow otherwise): rsp must be below
-/// the region top. The region top is `RS_BASE + RETURN_STACK_BYTES`.
+/// Return-stack pop precondition (underflow otherwise): rsp must stay at
+/// least one entry below the container's return address. That address sits
+/// in the top slot of the region, at `RS_LIMIT - 8`; the -1 sentinel lives
+/// just under it. Sizing the region so the sentinel is the 65536th entry
+/// makes the overflow point match the engine exactly (65535 Forth
+/// entries fit, the 65536th push dies).
 fn rs_pop_check(e: &mut Emitter, d: &Dies) {
-    load_rtfield(e, RCX, rtoff::RS_BASE);
-    // The topmost 8 bytes hold the trampoline's return address; popping
-    // down to it means the -1 sentinel is gone -> return stack underflow.
-    add_imm32(e, RCX, limits::RETURN_STACK_BYTES as i32 - 8);
+    load_rtfield(e, RCX, rtoff::RS_LIMIT);
+    add_imm32(e, RCX, -8);
     cmp_rr(e, 4, RCX); // cmp rsp, rcx
     jcc_label(e, CC_AE, d.rs_under);
 }

@@ -216,6 +216,10 @@ pub extern "C" fn h_ffi_call(rt: *mut RtState, f: i64, n: i64) -> i64 {
 }
 
 /// Fill a GOT with the helper addresses, in `helpers` order.
+// The machine code wants plain addresses; casting a function item straight
+// to an integer trips the `function_casts_as_integer` lint on every line,
+// so the whole table carries one targeted allow.
+#[allow(function_casts_as_integer)]
 pub fn fill_got(got: &mut [u64; helpers::COUNT]) {
     let fns: [usize; helpers::COUNT] = [
         h_emit as usize,

@@ -6,10 +6,11 @@
 //!
 //! Return-stack frames are 16 bytes each (`sub sp, sp, #16`): sp stays
 //! 16-byte aligned at every helper call, matching the AAPCS64 contract
-//! without any dynamic realignment. The region is sized to exactly
-//! 65536 entries, so overflow trips at the same logical depth as the
-//! engine. The frame's payload (return address or `>R` value) lives at
-//! `[sp, #8]`.
+//! without any dynamic realignment. The region holds exactly 65536
+//! Forth/sentinel entries plus one container frame (see `fjit::run`'s
+//! region sizing — the extra frame is what makes the overflow point
+//! engine-exact at 65535 Forth entries). The frame's payload (return
+//! address or `>R` value) lives at `[sp, #8]`.
 //!
 //! Helper calls are `mov x0, x25; ldr x16, [x25, #8*idx]; blr x16` —
 //! x0-x7 hold up to 8 arguments, and x25-x28 (callee-saved) survive.
@@ -18,7 +19,6 @@
 //! in **x0**.
 
 use super::{helpers, rtoff, Emitter, PatchKind, PatchTarget, Target};
-use forth_core::ir::limits;
 use forth_core::ir::{Inst, Program};
 
 // Registers.
@@ -47,8 +47,6 @@ const GT: u8 = 12; // signed >
 
 // Return-stack frame size (16 bytes: keeps sp 16-byte aligned always).
 const RS_FRAME: u32 = 16;
-/// Region bytes for 65536 entries.
-const RS_REGION: u32 = limits::RETURN_STACK_ENTRIES as u32 * RS_FRAME; // 1 MiB
 
 struct Dies {
     ds_under: u32,
@@ -65,11 +63,17 @@ struct Dies {
 // ---------------------------------------------------------------------------
 
 pub fn entry_stub(e: &mut Emitter, program: &Program) {
-    // The caller did `blr code_base`; lr is the return-stack sentinel.
-    // Push it as the first return-stack frame, then jump into the entry
-    // word. Its trailing Ret pops this frame and returns to the caller.
+    // The caller did `blr code_base`; lr is the container's return address.
+    // Frame it first, then push the engine's -1 SENTINEL frame on top —
+    // top-level `R@` must read -1 and popping it must raise `return stack
+    // underflow`, exactly like the engine. The entry word's trailing Ret
+    // (special-cased for word 0 below) skips the sentinel frame and
+    // returns through the container frame.
     sub_sp_imm(e, RS_FRAME);
     str_x30_sp8(e);
+    movn(e, X16, 0); // x16 = -1
+    sub_sp_imm(e, RS_FRAME);
+    str_sp_off(e, 8, X16);
     b_label(e, program.entry as u32);
 }
 
@@ -335,10 +339,21 @@ fn emit_inst(
             b_label(e, *callee as u32);
         }
         Inst::Ret => {
-            rs_pop_check(e, d);
-            ldr_sp_off(e, X16, 8);
-            add_sp_imm(e, RS_FRAME);
-            br_x16(e);
+            if w == 0 {
+                // Word 0 is `(main)`, which nothing ever calls: every Ret
+                // in it executes at top level with the sentinel frame on
+                // top of the container's return frame. Skip the sentinel,
+                // pop the container frame and branch through it — the
+                // engine's "Ret popped the sentinel, program over".
+                ldr_sp_off(e, X16, 24); // payload of the container frame
+                add_sp_imm(e, 2 * RS_FRAME);
+                br_x16(e);
+            } else {
+                rs_pop_check(e, d);
+                ldr_sp_off(e, X16, 8);
+                add_sp_imm(e, RS_FRAME);
+                br_x16(e);
+            }
         }
         Inst::Branch(o) => {
             let t = branch_target(pc, *o, body);
@@ -500,8 +515,10 @@ fn rs_push_check(e: &mut Emitter, d: &Dies) {
 
 fn rs_pop_check(e: &mut Emitter, d: &Dies) {
     ldr_rtfield(e, X16, rtoff::RS_LIMIT);
+    sub_imm(e, X16, X16, RS_FRAME);
     cmp_sp(e, X16);
-    bcond_label(e, HS, d.rs_under); // sp >= limit: region empty
+    bcond_label(e, HS, d.rs_under); // sp >= limit-16: only the container
+    // frame remains — popping it means the sentinel is long gone.
 }
 
 /// addr in x0, len in x2. Negative addr dies; addr+len > ram_len dies.

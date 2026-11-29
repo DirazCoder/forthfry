@@ -2,7 +2,7 @@
 //! it, then execute. Add visibility into the crash.
 
 use fjit::codegen::{self, helpers, rtoff};
-use forth_core::host::{BufferHost, HostIo, StdioHost};
+use forth_core::host::HostIo;
 
 /// Unbuffered host: every byte goes straight to fd 1 so nothing is lost
 /// when the JIT crashes.
@@ -22,7 +22,6 @@ impl HostIo for RawHost {
     fn as_any(&mut self) -> &mut dyn std::any::Any { self }
 }
 use forth_core::ir::limits;
-use forth_core::engine::Engine;
 use forth_core::Frontend;
 use std::io::Write;
 
@@ -41,8 +40,12 @@ fn main() {
     fjit::dbg_protect_rx(code, code_len).expect("protect");
 
     let ds = fjit::dbg_map_rw(limits::DATA_STACK_BYTES as usize).expect("ds");
-    let rs_bytes = limits::RETURN_STACK_BYTES;
-    let rs = fjit::dbg_map_rw(rs_bytes).expect("rs");
+    // 65536 Forth entries + 1 container frame + helper-frame slack below
+    // the Forth-visible base (see fjit::run).
+    let rs_bytes = limits::RETURN_STACK_BYTES + 8;
+    let rs = fjit::dbg_map_rw(256 * 1024 + rs_bytes).expect("rs");
+    let rs_base = rs as usize + 256 * 1024;
+    let rs_top = rs_base + rs_bytes;
     let ram = fjit::dbg_map_rw(limits::RAM_MAX as usize).expect("ram");
     unsafe { std::ptr::copy_nonoverlapping(program.data.as_ptr(), ram, program.data.len()) };
     let ram_len = limits::RAM_INITIAL.max(program.data.len() as u64);
@@ -54,8 +57,8 @@ fn main() {
         ram_base: ram as u64,
         ds_base: ds as u64,
         ds_limit: (ds as usize + limits::DATA_STACK_BYTES) as u64,
-        rs_base: rs as u64,
-        rs_limit: (rs as usize + rs_bytes) as u64,
+        rs_base: rs_base as u64,
+        rs_limit: rs_top as u64,
         ram_len,
         here: ram_len,
         scratch: [0; 8],
@@ -72,7 +75,7 @@ fn main() {
     println!("code      = {:p} ({code_len} bytes)", code);
     println!("ram       = {ram:p} len {ram_len}");
     println!("ds        = {ds:p}..{:#x}", ds as usize + limits::DATA_STACK_BYTES);
-    println!("rs        = {rs:p}..{:#x}", rs as usize + rs_bytes);
+    println!("rs        = {rs:p}..{:#x}", rs_top);
     println!("host_ptr  = {:#x}", host_ptr as usize);
     unsafe {
         let fat = host_ptr as *const u64;
@@ -100,7 +103,7 @@ fn main() {
     println!("code mmap          = {:p} (entry)", code);
     println!("--- entering JIT ---");
     let _ = std::io::stdout().flush();
-    unsafe { fjit::dbg_trampoline(code, &mut rt, ram, ram_len, ds, rs as usize + rs_bytes) };
+    unsafe { fjit::dbg_trampoline(code, &mut rt, ram, ram_len, ds, rs_top) };
     println!("[JIT returned] probe_rsp={:#x} probe2={:#x} saved={:#x}", rt.probe_sp, rt.probe2_sp, rt.saved_sp);
     drop(unsafe { Box::from_raw(host_ptr) });
     let _ = std::io::stdout().flush();

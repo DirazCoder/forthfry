@@ -164,3 +164,23 @@ fn out_of_memory() {
 fn bye_exits_clean() {
     check(".\" pre\" CR BYE .\" post\"");
 }
+
+#[test]
+fn top_level_exit_ends_the_program() {
+    // EXIT at top level pops the sentinel like the engine does — a clean
+    // end, with everything behind it dead.
+    check(".\" a\" EXIT .\" b\" CR .\" c\"");
+}
+
+#[test]
+fn return_stack_capacity_matches_engine() {
+    // The engine's return stack holds 65536 entries INCLUDING the sentinel:
+    // 65535 nested calls fit, the 65536th push dies with `return stack
+    // overflow`. Core words only — `1+` is a prelude word whose own call
+    // frame would muddy the count. Region sizing on both native arches must
+    // land on that exact number.
+    check(
+        "VARIABLE D : R D @ 1 + DUP D ! 65535 < IF RECURSE THEN ; R D @ . CR",
+    );
+    check("VARIABLE D : R D @ 1 + DUP D ! 65536 < IF RECURSE THEN ; R");
+}

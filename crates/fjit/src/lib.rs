@@ -47,13 +47,28 @@ pub fn run(program: &Program) -> i32 {
 
     // --- regions -----------------------------------------------------------
     let ds = map_rw(limits::DATA_STACK_BYTES as usize).expect("mmap data stack");
-    // arm64 frames are 16 bytes so sp stays 16-aligned; x64 frames are the
-    // 8-byte hardware return addresses. Both hold 65536 entries.
-    let rs_bytes = match target.arch {
-        codegen::Arch::Aarch64 => limits::RETURN_STACK_ENTRIES * 16,
-        codegen::Arch::X86_64 => limits::RETURN_STACK_BYTES,
+    // Return-stack region: 65536 Forth-visible entries plus one container
+    // entry holding the trampoline's return address (the engine counts the
+    // sentinel among its 65536 entries; the container frame plays that
+    // role). arm64 frames are 16 bytes, x64 frames are the 8-byte hardware
+    // return addresses. Sizing the mapping this way makes the overflow
+    // point engine-exact: 65535 Forth entries fit, the 65536th push dies.
+    let rs_frame = match target.arch {
+        codegen::Arch::Aarch64 => 16usize,
+        codegen::Arch::X86_64 => 8usize,
     };
-    let rs = map_rw(rs_bytes).expect("mmap return stack");
+    let rs_entries = limits::RETURN_STACK_ENTRIES;
+    let rs_map_bytes = rs_entries * rs_frame + rs_frame; // +1 container frame
+    // Helper calls (including the die tails) run on this region: the JIT
+    // parks rsp/sp and the callee's frames go below it, so a call at the
+    // deepest Forth depth writes past the region bottom. The slack below
+    // rt.rs_base absorbs that; it is invisible to the Forth checks.
+    let rs_slack = 256 * 1024;
+    let rs = map_rw(rs_slack + rs_map_bytes).expect("mmap return stack");
+    let rs_base = (rs as usize + rs_slack) as u64;
+    // One past the region — also the initial sp: `call`/`blr` into the code
+    // base puts the container's return address in the top slot.
+    let rs_top = rs_base + rs_map_bytes as u64;
     // 1 GiB of zeroed, lazily-committed RAM; the data section sits at 0.
     let ram = map_rw(limits::RAM_MAX as usize).expect("mmap ram");
     unsafe {
@@ -72,8 +87,8 @@ pub fn run(program: &Program) -> i32 {
         ram_base: ram as u64,
         ds_base: ds as u64,
         ds_limit: (ds as usize + limits::DATA_STACK_BYTES) as u64,
-        rs_base: rs as u64,
-        rs_limit: (rs as usize + rs_bytes) as u64,
+        rs_base,
+        rs_limit: rs_top,
         ram_len,
         here: ram_len,
         scratch: [0; 8],
@@ -84,7 +99,7 @@ pub fn run(program: &Program) -> i32 {
     };
     runtime::fill_got(&mut rt.got);
 
-    unsafe { trampoline(code, &mut rt, ram, ram_len, ds, rs as usize + rs_bytes) };
+    unsafe { trampoline(code, &mut rt, ram, ram_len, ds, rs_top as usize) };
 
     // Clean finish: reclaim the host (flushes buffered output).
     drop(unsafe { Box::from_raw(host_ptr) });
