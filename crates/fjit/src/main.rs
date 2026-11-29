@@ -1,16 +1,20 @@
 //! `fjit-run` — JIT CLI. Compiles `.f` source (or loads `.fbc` bytecode)
 //! and runs it through the in-process JIT.
 
+#[cfg(unix)]
 use std::io::Write;
+#[cfg(unix)]
 use std::path::Path;
 use std::process::ExitCode;
 
+#[cfg(unix)]
 const USAGE: &str = "usage: fjit-run [options] <program.f | program.fbc>
 
 options:
       --no-opt           disable the IR optimizer
   -h, --help             show this help";
 
+#[cfg(unix)]
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut input: Option<String> = None;
@@ -87,4 +91,10 @@ fn main() -> ExitCode {
     let code = fjit::run(&program);
     let _ = std::io::stdout().flush();
     ExitCode::from(code as u8)
+}
+
+#[cfg(not(unix))]
+fn main() -> ExitCode {
+    eprintln!("fjit-run is only available on Unix hosts");
+    ExitCode::FAILURE
 }

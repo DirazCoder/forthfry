@@ -21,8 +21,11 @@
 pub mod codegen;
 pub mod runtime;
 
+#[cfg(unix)]
 use forth_core::host::{HostIo, StdioHost};
+#[cfg(unix)]
 use forth_core::ir::limits;
+#[cfg(unix)]
 use forth_core::Program;
 
 /// JIT-compile `program` for the host target and run it to completion.
@@ -31,6 +34,7 @@ use forth_core::Program;
 /// finish (or `BYE`), `n` for `Exit(n)`. Runtime errors print
 /// `runtime error: <text>` to stderr and exit(1) from inside the helper
 /// — this function only returns on a clean finish.
+#[cfg(unix)]
 pub fn run(program: &Program) -> i32 {
     let target = codegen::Target::host();
     let mut module = codegen::compile_program(program, target);
@@ -281,8 +285,5 @@ pub unsafe fn trampoline(
     );
 }
 
-#[cfg(not(any(
-    all(target_arch = "x86_64", unix),
-    all(target_arch = "aarch64", unix)
-)))]
-compile_error!("fjit currently supports x86-64 and aarch64 unix hosts (linux, macos)");
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+compile_error!("fjit code generation supports x86-64 and aarch64 targets");

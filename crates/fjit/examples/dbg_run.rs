@@ -1,12 +1,16 @@
 //! Debug runner: build the runtime state exactly like fjit::run, print
 //! it, then execute. Add visibility into the crash.
 
+#[cfg(all(unix, target_arch = "x86_64"))]
 use fjit::codegen::{self, helpers, rtoff};
+#[cfg(all(unix, target_arch = "x86_64"))]
 use forth_core::host::HostIo;
 
 /// Unbuffered host: every byte goes straight to fd 1 so nothing is lost
 /// when the JIT crashes.
+#[cfg(all(unix, target_arch = "x86_64"))]
 struct RawHost;
+#[cfg(all(unix, target_arch = "x86_64"))]
 impl HostIo for RawHost {
     fn emit(&mut self, byte: u8) {
         use std::io::Write;
@@ -21,10 +25,14 @@ impl HostIo for RawHost {
     fn close_file(&mut self, _fd: i64) {}
     fn as_any(&mut self) -> &mut dyn std::any::Any { self }
 }
+#[cfg(all(unix, target_arch = "x86_64"))]
 use forth_core::ir::limits;
+#[cfg(all(unix, target_arch = "x86_64"))]
 use forth_core::Frontend;
+#[cfg(all(unix, target_arch = "x86_64"))]
 use std::io::Write;
 
+#[cfg(all(unix, target_arch = "x86_64"))]
 fn main() {
     let src = std::env::args().nth(1).unwrap_or_else(|| "65 EMIT".into());
     let mut fe = Frontend::new(true);
@@ -82,6 +90,7 @@ fn main() {
         println!("  [host_ptr+0] (data)    = {:#018x}", *fat);
         println!("  [host_ptr+8] (vtable)  = {:#018x}", *fat.add(1));
     }
+
     println!("got[0] (h_emit) = {:#018x}", rt.got[0]);
     println!("rtoff: GOT={} RAM_BASE={} DS_BASE={} DS_LIMIT={} RS_BASE={} RAM_LEN={} HERE={} SCRATCH={} HOST={} RS_LIMIT={} SAVED_SP={}",
         rtoff::GOT, rtoff::RAM_BASE, rtoff::DS_BASE, rtoff::DS_LIMIT, rtoff::RS_BASE,
@@ -108,3 +117,6 @@ fn main() {
     drop(unsafe { Box::from_raw(host_ptr) });
     let _ = std::io::stdout().flush();
 }
+
+#[cfg(not(all(unix, target_arch = "x86_64")))]
+fn main() {}

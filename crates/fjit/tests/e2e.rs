@@ -3,6 +3,8 @@
 //! host — exactly what `finterp` runs. Byte-identical stdout, stderr,
 //! and exit code, including the runtime-error paths.
 
+#![cfg(unix)]
+
 use forth_core::engine::Engine;
 use forth_core::errors::RunError;
 use forth_core::host::BufferHost;

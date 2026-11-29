@@ -33,6 +33,23 @@ pub struct Engine {
     /// Current (word, pc) — exposed for the debugger.
     pub cur_wid: WordId,
     pub cur_pc: usize,
+    undo_enabled: bool,
+    undo: Vec<UndoRecord>,
+    active_undo: Option<UndoRecord>,
+}
+
+struct UndoRecord {
+    cur_wid: WordId,
+    cur_pc: usize,
+    dstack_len: usize,
+    dstack_popped: Vec<i64>,
+    rstack_len: usize,
+    rstack_popped: Vec<i64>,
+    ram_len: usize,
+    logical_ram_len: u64,
+    here: u64,
+    ram_changes: Vec<(usize, Vec<u8>)>,
+    irreversible: bool,
 }
 
 impl Engine {
@@ -56,6 +73,9 @@ impl Engine {
             no_ffi: false,
             cur_wid: program.entry,
             cur_pc: 0,
+            undo_enabled: false,
+            undo: Vec::new(),
+            active_undo: None,
         }
     }
 
@@ -71,7 +91,11 @@ impl Engine {
     // -- stack helpers ------------------------------------------------------
 
     fn dpop(&mut self) -> RResult<i64> {
-        self.dstack.pop().ok_or(DataStackUnderflow)
+        let value = self.dstack.pop().ok_or(DataStackUnderflow)?;
+        if let Some(record) = &mut self.active_undo {
+            record.dstack_popped.push(value);
+        }
+        Ok(value)
     }
 
     fn dpush(&mut self, v: i64) -> RResult<()> {
@@ -83,7 +107,11 @@ impl Engine {
     }
 
     fn rpop(&mut self) -> RResult<i64> {
-        self.rstack.pop().ok_or(ReturnStackUnderflow)
+        let value = self.rstack.pop().ok_or(ReturnStackUnderflow)?;
+        if let Some(record) = &mut self.active_undo {
+            record.rstack_popped.push(value);
+        }
+        Ok(value)
     }
 
     fn rpush(&mut self, v: i64) -> RResult<()> {
@@ -114,11 +142,24 @@ impl Engine {
 
     fn store(&mut self, addr: i64, size: u64, val: i64) -> RResult<()> {
         let a = self.check_range(addr, size)?;
+        self.record_ram_change(a, size as usize);
         let v = val as u64;
         for i in 0..size as usize {
             self.ram[a + i] = ((v >> (8 * i)) & 0xFF) as u8;
         }
         Ok(())
+    }
+
+    fn record_ram_change(&mut self, start: usize, len: usize) {
+        if let Some(record) = &mut self.active_undo {
+            record.ram_changes.push((start, self.ram[start..start + len].to_vec()));
+        }
+    }
+
+    fn mark_irreversible(&mut self) {
+        if let Some(record) = &mut self.active_undo {
+            record.irreversible = true;
+        }
     }
 
     fn read_bytes(&self, addr: i64, len: u64) -> RResult<String> {
@@ -137,6 +178,8 @@ impl Engine {
         self.rstack.push(SENTINEL);
         self.cur_wid = self.entry;
         self.cur_pc = 0;
+        self.undo.clear();
+        self.active_undo = None;
     }
 
     /// Execute exactly one instruction at `cur_wid`/`cur_pc`. Returns
@@ -146,6 +189,28 @@ impl Engine {
     /// [`Engine::run`] is just `reset` + a loop over it — so `fdbg` can step
     /// and rewind without duplicating the reference behavior.
     pub fn step(&mut self) -> RResult<bool> {
+        if !self.undo_enabled {
+            return self.step_inner();
+        }
+        self.active_undo = Some(UndoRecord {
+            cur_wid: self.cur_wid,
+            cur_pc: self.cur_pc,
+            dstack_len: self.dstack.len(),
+            dstack_popped: Vec::new(),
+            rstack_len: self.rstack.len(),
+            rstack_popped: Vec::new(),
+            ram_len: self.ram.len(),
+            logical_ram_len: self.ram_len,
+            here: self.here,
+            ram_changes: Vec::new(),
+            irreversible: false,
+        });
+        let result = self.step_inner();
+        self.undo.push(self.active_undo.take().expect("step undo record"));
+        result
+    }
+
+    fn step_inner(&mut self) -> RResult<bool> {
         let wid = self.cur_wid;
         let pc = self.cur_pc;
         let inst = match self.words.get(wid as usize).and_then(|b| b.get(pc)) {
@@ -333,18 +398,24 @@ impl Engine {
                 }
                 Inst::Emit => {
                     let c = self.dpop()?;
+                    self.mark_irreversible();
                     self.io.emit((c & 0xFF) as u8);
                 }
                 Inst::Key => {
+                    self.mark_irreversible();
                     let c = self.io.key();
                     self.dpush(c as i64)?;
                 }
-                Inst::Bye => return Err(crate::errors::RunError::Exit(0)),
+                Inst::Bye => {
+                    self.mark_irreversible();
+                    return Err(crate::errors::RunError::Exit(0));
+                }
                 Inst::OpenFile => {
                     let mode = self.dpop()?;
                     let len = self.dpop()?;
                     let addr = self.dpop()?;
                     let path = self.read_bytes(addr, len as u64)?;
+                    self.mark_irreversible();
                     let fd = self.io.open_file(&path, mode);
                     self.dpush(fd)?;
                 }
@@ -356,6 +427,8 @@ impl Engine {
                         return Err(MemoryOutOfBounds(addr));
                     }
                     let a = self.check_range(addr, len as u64)?;
+                    self.record_ram_change(a, len as usize);
+                    self.mark_irreversible();
                     let n = {
                         let buf = &mut self.ram[a..a + len as usize];
                         self.io.read_file(fd, buf)
@@ -370,6 +443,7 @@ impl Engine {
                         return Err(MemoryOutOfBounds(addr));
                     }
                     let a = self.check_range(addr, len as u64)?;
+                    self.mark_irreversible();
                     let n = {
                         let buf = &self.ram[a..a + len as usize];
                         self.io.write_file(fd, buf)
@@ -378,6 +452,7 @@ impl Engine {
                 }
                 Inst::CloseFile => {
                     let fd = self.dpop()?;
+                    self.mark_irreversible();
                     self.io.close_file(fd);
                 }
                 Inst::Alloc => {
@@ -407,6 +482,7 @@ impl Engine {
                     let len = self.dpop()?;
                     let addr = self.dpop()?;
                     let name = self.read_bytes(addr, len as u64)?;
+                    self.mark_irreversible();
                     let h = ffi::dl_open(&name);
                     self.dpush(h)?;
                 }
@@ -418,6 +494,7 @@ impl Engine {
                     let addr = self.dpop()?;
                     let handle = self.dpop()?;
                     let sym = self.read_bytes(addr, len as u64)?;
+                    self.mark_irreversible();
                     let p = ffi::dl_sym(handle, &sym);
                     self.dpush(p)?;
                 }
@@ -431,6 +508,7 @@ impl Engine {
                         *slot = self.dpop()?;
                     }
                     let f = self.dpop()?;
+                    self.mark_irreversible();
                     let r = unsafe { ffi::ffi_call(f, &args) };
                     self.dpush(r)?;
                 }
@@ -444,5 +522,45 @@ impl Engine {
         self.reset();
         while self.step()? {}
         Ok(())
+    }
+
+    /// Rewind the most recently executed instruction. External side effects
+    /// cannot be rolled back, so I/O, FFI, and process-exit instructions are
+    /// rewind barriers.
+    pub fn step_back(&mut self) -> Result<(), &'static str> {
+        if !self.undo_enabled {
+            return Err("rewind is disabled");
+        }
+        let record = self.undo.last().ok_or("no instruction to rewind")?;
+        if record.irreversible {
+            return Err("cannot rewind across an external side effect");
+        }
+        let record = self.undo.pop().expect("undo record checked above");
+
+        self.dstack.truncate(record.dstack_len - record.dstack_popped.len());
+        self.dstack.extend(record.dstack_popped.into_iter().rev());
+        self.rstack.truncate(record.rstack_len - record.rstack_popped.len());
+        self.rstack.extend(record.rstack_popped.into_iter().rev());
+        for (start, bytes) in record.ram_changes.into_iter().rev() {
+            self.ram[start..start + bytes.len()].copy_from_slice(&bytes);
+        }
+        self.ram.truncate(record.ram_len);
+        self.ram_len = record.logical_ram_len;
+        self.here = record.here;
+        self.cur_wid = record.cur_wid;
+        self.cur_pc = record.cur_pc;
+        Ok(())
+    }
+
+    pub fn data_stack(&self) -> &[i64] {
+        &self.dstack
+    }
+
+    pub fn return_stack(&self) -> &[i64] {
+        &self.rstack
+    }
+
+    pub fn enable_undo(&mut self) {
+        self.undo_enabled = true;
     }
 }

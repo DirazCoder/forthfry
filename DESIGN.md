@@ -142,6 +142,12 @@ dead-code elimination (reachability from pc 0 through Branch/ZeroBranch/
 Call/Ret), and jump-offset recalculation. Must be transparent to observable
 behavior.
 
+`fdbg` steps the unoptimized Forth IR and maps the current instruction back
+to its source token and line/column. It supports breakpoints by word and
+instruction index, stack and RAM inspection, and instruction rewind. Rewind
+is blocked across I/O, FFI, and process-exit instructions because those
+external side effects cannot be undone.
+
 ## Backend-specific layout facts
 
 - **fjit** (host exec): x86-64: `r15` = data stack pointer, `r13` = RAM
