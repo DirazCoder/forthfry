@@ -1,0 +1,9 @@
+[package]
+name = "fnative"
+version.workspace = true
+edition.workspace = true
+description = "Standalone turnkey executable generator (ELF64/Mach-O/PE32+)"
+
+[dependencies]
+forth-core = { path = "../forth-core" }
+fjit = { path = "../fjit" }
