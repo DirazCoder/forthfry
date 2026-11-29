@@ -81,17 +81,38 @@ pub mod helpers {
     pub const DIE_DIV0: u32 = 15;
     pub const DIE_MEM: u32 = 16;
     pub const DIE_OOM: u32 = 17;
-    pub const COUNT: usize = 18;
+    pub const FFI_CALL: u32 = 18;
+    pub const COUNT: usize = 19;
 }
 
 /// Offsets into the runtime state struct (see fjit::runtime::RtState).
+/// Order is load-bearing: the machine code hard-codes these displacements.
 pub mod rtoff {
+    /// Function-pointer table, `helpers::COUNT` slots.
     pub const GOT: u32 = 0;
-    pub const DS_BASE: u32 = (helpers::COUNT * 8) as u32;
-    pub const DS_LIMIT: u32 = DS_BASE + 8;
-    pub const RS_BASE: u32 = DS_LIMIT + 8;
-    pub const RAM_LEN: u32 = RS_BASE + 8;
-    pub const PAD: u32 = RAM_LEN + 8;
+    pub const RAM_BASE: u32 = (super::helpers::COUNT * 8) as u32; // 152
+    pub const DS_BASE: u32 = RAM_BASE + 8; // 160
+    pub const DS_LIMIT: u32 = DS_BASE + 8; // 168
+    pub const RS_BASE: u32 = DS_LIMIT + 8; // 176
+    /// Logical RAM length; updated by the ALLOC helper (JIT reloads r14/x26).
+    pub const RAM_LEN: u32 = RS_BASE + 8; // 184
+    /// Bump-allocator `here` (matches the engine's private `here`).
+    pub const HERE: u32 = RAM_LEN + 8; // 192
+    /// 8 scratch cells for FfiCall argument staging.
+    pub const SCRATCH: u32 = HERE + 8; // 200..264
+    /// `*mut Box<dyn HostIo>` (thin pointer to a boxed host object).
+    pub const HOST: u32 = SCRATCH + 64; // 264
+    /// One past the return-stack region (entries are 16 bytes on arm64,
+    /// 8 on x64; both regions hold exactly 65536 entries).
+    pub const RS_LIMIT: u32 = HOST + 8; // 272
+    /// Trampoline save slot for the caller's stack pointer. The JIT
+    /// preserves the runtime-state register, so this survives a run.
+    pub const SAVED_SP: u32 = RS_LIMIT + 8; // 280
+    /// Debug probe: rsp right after the trampoline switches to the rs region.
+    pub const PROBE_SP: u32 = SAVED_SP + 8; // 288
+    /// Debug probe: rsp at the JIT's call_helper.
+    pub const PROBE2_SP: u32 = PROBE_SP + 8; // 296
+    pub const SIZE: u32 = PROBE2_SP + 8; // 304
 }
 
 // ---------------------------------------------------------------------------
@@ -113,6 +134,8 @@ pub enum PatchKind {
     ArmB { bl: bool },
     /// arm64 `CBZ`/`CBNZ` imm19.
     ArmCbz { nz: bool },
+    /// arm64 `B.cond` imm19.
+    ArmBcond { cond: u8 },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -149,6 +172,10 @@ impl Emitter {
 
     pub fn u8(&mut self, b: u8) {
         self.code.push(b);
+    }
+
+    pub fn u32le(&mut self, v: u32) {
+        self.code.extend_from_slice(&v.to_le_bytes());
     }
 
     pub fn bytes(&mut self, bs: &[u8]) {
@@ -220,6 +247,18 @@ pub fn patch(module: &mut Module, base: u64) {
                     module.read32(f.pos) | (imm19 << 5) | if nz { 1 << 24 } else { 0 };
                 module.write32(f.pos, word);
             }
+            PatchKind::ArmBcond { cond } => {
+                let pc = base + pos as u64;
+                let off = addr as i64 - pc as i64;
+                assert!(off.rem_euclid(4) == 0, "arm64 branch misaligned");
+                assert!(
+                    off.unsigned_abs() <= 0x7FFF * 4,
+                    "arm64 b.cond out of range"
+                );
+                let imm19 = ((off >> 2) as u32) & 0x7FFF;
+                let word = module.read32(f.pos) | (imm19 << 5) | (cond as u32);
+                module.write32(f.pos, word);
+            }
         }
     }
 }
@@ -240,13 +279,19 @@ impl Module {
 // driver
 // ---------------------------------------------------------------------------
 
-/// Compile a program to machine code. Word `w` starts at label `w`; word 0
-/// (main) is emitted first, so the code base doubles as the entry address.
+/// Compile a program to machine code. Word `w` starts at label `w`. At
+/// offset 0 an entry stub is emitted: it installs the return-stack sentinel
+/// (the caller's return address) and jumps to the entry word, so callers
+/// simply `call`/`blr` the code base.
 pub fn compile_program(program: &Program, target: Target) -> Module {
     let live = live_words(program);
     let mut e = Emitter::new();
     for _ in 0..program.words.len() {
         e.label();
+    }
+    match target.arch {
+        Arch::X86_64 => x64::entry_stub(&mut e, program),
+        Arch::Aarch64 => arm64::entry_stub(&mut e, program),
     }
     match target.arch {
         Arch::X86_64 => x64::emit(&mut e, program, target, &live),

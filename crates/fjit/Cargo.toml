@@ -6,3 +6,7 @@ description = "In-memory native JIT compiler (x86-64 + aarch64)"
 
 [dependencies]
 forth-core = { path = "../forth-core" }
+
+[[bin]]
+name = "fjit-run"
+path = "src/main.rs"

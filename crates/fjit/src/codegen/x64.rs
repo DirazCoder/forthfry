@@ -9,73 +9,644 @@
 //!
 //! - pop: `sub r15, 8; cmp r15, [r12+DS_BASE]; jb die_ds_underflow`
 //! - push: `cmp r15, [r12+DS_LIMIT]; jae die_ds_overflow; mov [r15], x; add r15, 8`
-//! - memory: `cmp addr, r14; jae die_mem(addr)` (unsigned compare catches
-//!   negative addresses for free, exactly like the engine's `addr < 0 ||
-//!   addr >= ram_len` check)
+//! - memory: unsigned compares against `r14` catch negative addresses for
+//!   free, exactly like the engine's `addr < 0 || addr + size > ram_len`
+//!   check. (addr, len) range tests check the sign of addr separately
+//!   first, because e.g. `addr = -1, len = 1` would wrap around unsigned.
 //!
 //! Helper calls go through the GOT (`call [r12 + 8*idx]`) with dynamic
-//! 16-byte stack alignment (our >R / R> / calls change rsp by 8 each, so
+//! 16-byte stack alignment (>R / R> / calls move rsp by 8 each, so
 //! alignment varies at runtime) and the 32-byte Win64 shadow space on
 //! Windows. r12-r15 are callee-saved in SysV and Win64, so they survive
 //! every call.
+//!
+//! Error-tail convention: jumps to `die_mem` carry the offending address
+//! in **rsi**; all other die-tails need nothing.
 
 use super::{helpers, rtoff, Emitter, Os, PatchKind, PatchTarget, Target};
 use forth_core::ir::limits;
-use forth_core::ir::Inst;
+use forth_core::ir::{Inst, Program};
 
 // Registers (encoding order rax=0..r15=15).
 const RAX: u8 = 0;
 const RCX: u8 = 1;
 const RDX: u8 = 2;
-const RBX: u8 = 3;
-const RSP: u8 = 4;
-const RBP: u8 = 5;
 const RSI: u8 = 6;
 const RDI: u8 = 7;
 const R8: u8 = 8;
 const R9: u8 = 9;
-const R10: u8 = 10;
-const R11: u8 = 11;
 const R12: u8 = 12;
 const R13: u8 = 13;
 const R14: u8 = 14;
 const R15: u8 = 15;
 
 // Condition codes for Jcc rel32 (0F 8x).
-const CC_O: u8 = 0;
 const CC_B: u8 = 2; // unsigned below
-const CC_AE: u8 = 3;
-const CC_E: u8 = 4;
-const CC_NE: u8 = 5;
+const CC_AE: u8 = 3; // unsigned above-or-equal
+const CC_E: u8 = 4; // equal
+const CC_NE: u8 = 5; // not equal
+const CC_BE: u8 = 6; // unsigned below-or-equal
+const CC_A: u8 = 7; // unsigned above
+const CC_S: u8 = 8; // sign (negative)
 
 // ALU opcodes for `/r` forms: op r/m64, r64.
 const OP_ADD: u8 = 0x01;
-const OP_OR: u8 = 0x09;
-const OP_AND: u8 = 0x21;
-const OP_SUB: u8 = 0x29;
-const OP_XOR: u8 = 0x31;
 const OP_CMP: u8 = 0x39;
 
-pub fn emit(e: &mut Emitter, program: &forth_core::ir::Program, target: Target, live: &[bool]) {
-    let cx = Cx { win: target.os == Os::Windows };
-    for (w, body) in program.words.iter().enumerate() {
-        if !live[w] {
-            continue;
-        }
-        e.bind(w as u32);
-        for (pc, inst) in body.iter().enumerate() {
-            emit_inst(e, &cx, inst, program, pc, body);
-        }
-    }
+// Shared error-tail labels (bound at the very end of the module).
+struct Dies {
+    ds_under: u32,
+    ds_over: u32,
+    rs_under: u32,
+    rs_over: u32,
+    div0: u32,
+    mem: u32,
+    oom: u32,
 }
 
 struct Cx {
     win: bool,
 }
 
-// ----- encoding helpers ----------------------------------------------------
+// ---------------------------------------------------------------------------
+// entry stub
+// ---------------------------------------------------------------------------
 
-/// REX byte. `r`/`b` are "the extension bit of reg / rm".
+pub fn entry_stub(e: &mut Emitter, program: &Program) {
+    // The caller did `call code_base`; the hardware-pushed return address
+    // is the return-stack sentinel. Tail-jump into the entry word.
+    jmp_label(e, program.entry as u32);
+}
+
+// ---------------------------------------------------------------------------
+// driver
+// ---------------------------------------------------------------------------
+
+pub fn emit(e: &mut Emitter, program: &Program, target: Target, live: &[bool]) {
+    let cx = Cx { win: target.os == Os::Windows };
+    let dies = Dies {
+        ds_under: e.label(),
+        ds_over: e.label(),
+        rs_under: e.label(),
+        rs_over: e.label(),
+        div0: e.label(),
+        mem: e.label(),
+        oom: e.label(),
+    };
+    // One label per (word, pc) so Branch/ZeroBranch can target any
+    // instruction by its IR offset.
+    // Labels only for live words: a dead word is never branched into.
+    let inst_lab: Vec<Vec<u32>> = program
+        .words
+        .iter()
+        .enumerate()
+        .map(|(w, b)| {
+            if live[w] {
+                (0..b.len()).map(|_| e.label()).collect()
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+
+    for (w, body) in program.words.iter().enumerate() {
+        if !live[w] {
+            // Bind dead word labels harmlessly (never referenced) so the
+            // module has no unbound labels.
+            e.bind(w as u32);
+            continue;
+        }
+        e.bind(w as u32);
+        for (pc, inst) in body.iter().enumerate() {
+            e.bind(inst_lab[w][pc]);
+            emit_inst(e, &cx, &dies, inst, w, pc, body, &inst_lab);
+        }
+    }
+
+    emit_die_tails(e, &cx, &dies);
+}
+
+// ---------------------------------------------------------------------------
+// die tails
+// ---------------------------------------------------------------------------
+
+fn emit_die_tails(e: &mut Emitter, cx: &Cx, dies: &Dies) {
+    e.bind(dies.ds_under);
+    tail(e, cx, helpers::DIE_DS_UNDER, false);
+    e.bind(dies.ds_over);
+    tail(e, cx, helpers::DIE_DS_OVER, false);
+    e.bind(dies.rs_under);
+    tail(e, cx, helpers::DIE_RS_UNDER, false);
+    e.bind(dies.rs_over);
+    tail(e, cx, helpers::DIE_RS_OVER, false);
+    e.bind(dies.div0);
+    tail(e, cx, helpers::DIE_DIV0, false);
+    e.bind(dies.mem);
+    tail(e, cx, helpers::DIE_MEM, true);
+    e.bind(dies.oom);
+    tail(e, cx, helpers::DIE_OOM, false);
+}
+
+/// One die tail: load helper args, call the GOT slot (the helper prints the
+/// exact error message and exits the process), then `ud2` as a backstop.
+fn tail(e: &mut Emitter, cx: &Cx, slot: u32, addr_in_rsi: bool) {
+    if cx.win {
+        // Win64: (rcx = rt, rdx = addr)
+        mov_rr(e, RCX, R12);
+        if addr_in_rsi {
+            mov_rr(e, RDX, RSI);
+        }
+    } else {
+        // SysV: (rdi = rt, rsi = addr)
+        mov_rr(e, RDI, R12);
+    }
+    call_helper(e, cx, slot);
+    e.u8(0x0F);
+    e.u8(0x0B); // ud2
+}
+
+// ---------------------------------------------------------------------------
+// per-instruction lowering
+// ---------------------------------------------------------------------------
+
+fn emit_inst(
+    e: &mut Emitter,
+    cx: &Cx,
+    d: &Dies,
+    inst: &Inst,
+    w: usize,
+    pc: usize,
+    body: &[Inst],
+    inst_lab: &Vec<Vec<u32>>,
+) {
+    match inst {
+        Inst::Push(n) => {
+            mov_reg_imm(e, RAX, *n);
+            dpush_reg(e, RAX, d);
+        }
+        Inst::Dup => {
+            // len >= 1 (r15 > ds_base), then push (net +1: overflow check).
+            load_rtfield(e, RCX, rtoff::DS_BASE);
+            cmp_rr(e, R15, RCX);
+            jcc_label(e, CC_E, d.ds_under);
+            load_disp8_r15(e, RAX, -8);
+            dpush_reg(e, RAX, d);
+        }
+        Inst::Drop => {
+            dpop_rax(e, d);
+        }
+        Inst::Swap => {
+            need_ds(e, d, 16);
+            load_disp8_r15(e, RAX, -8);
+            load_disp8_r15(e, RDX, -16);
+            store_disp8_r15(e, -8, RDX);
+            store_disp8_r15(e, -16, RAX);
+        }
+        Inst::Over => {
+            need_ds(e, d, 16);
+            load_disp8_r15(e, RAX, -16);
+            dpush_reg(e, RAX, d);
+        }
+        Inst::Rot => {
+            need_ds(e, d, 24);
+            load_disp8_r15(e, RAX, -24);
+            load_disp8_r15(e, RCX, -16);
+            load_disp8_r15(e, RDX, -8);
+            store_disp8_r15(e, -24, RCX);
+            store_disp8_r15(e, -16, RDX);
+            store_disp8_r15(e, -8, RAX);
+        }
+        Inst::ToR => {
+            dpop_rax(e, d);
+            load_rtfield(e, RCX, rtoff::RS_BASE);
+            cmp_rr(e, 4, RCX); // cmp rsp, rcx
+            jcc_label(e, CC_BE, d.rs_over); // rsp <= base: region full
+            sub_rsp_8(e);
+            store_rsp_rax(e);
+        }
+        Inst::FromR => {
+            rs_pop_check(e, d);
+            load_rsp_rax(e);
+            add_rsp(e, 8);
+            dpush_reg(e, RAX, d);
+        }
+        Inst::FetchR => {
+            rs_pop_check(e, d);
+            load_rsp_rax(e);
+            dpush_reg(e, RAX, d);
+        }
+        Inst::Add | Inst::Sub | Inst::Mul | Inst::And | Inst::Or | Inst::Xor | Inst::Shl
+        | Inst::Shr => {
+            dpop2(e, d);
+            load_disp8_r15(e, RAX, 0); // a
+            load_disp8_r15(e, RCX, 8); // b
+            match inst {
+                Inst::Add => alu_rr(e, OP_ADD, RAX, RCX),
+                Inst::Sub => alu_rr(e, 0x29, RAX, RCX),
+                Inst::Mul => imul_rr(e, RAX, RCX),
+                Inst::And => alu_rr(e, 0x21, RAX, RCX),
+                Inst::Or => alu_rr(e, 0x09, RAX, RCX),
+                Inst::Xor => alu_rr(e, 0x31, RAX, RCX),
+                Inst::Shl => shift_cl(e, 4), // shl rax, cl (D3 /4)
+                Inst::Shr => shift_cl(e, 5), // shr rax, cl (D3 /5)
+                _ => unreachable!(),
+            }
+            store_disp8_r15(e, 0, RAX);
+            add_imm8(e, R15, 8); // net: 2 popped, 1 pushed
+        }
+        Inst::Div | Inst::Mod => {
+            // Engine order: pop b, zero check, pop a, then divide.
+            dpop_rax(e, d);
+            mov_rr(e, RCX, RAX); // rcx = b
+            test_rr(e, RCX, RCX);
+            jcc_label(e, CC_E, d.div0);
+            dpop_rax(e, d); // rax = a
+            let idiv = e.label();
+            let done = e.label();
+            mov_reg_imm(e, RDX, i64::MIN);
+            cmp_rr(e, RAX, RDX);
+            jcc_label(e, CC_NE, idiv);
+            cmp_rcx_m1(e);
+            jcc_label(e, CC_NE, idiv);
+            // i64::MIN / -1: quotient wraps to MIN, remainder wraps to 0.
+            match inst {
+                Inst::Div => store_disp8_r15(e, 0, RAX),
+                Inst::Mod => store_imm_r15(e, 0, 0),
+                _ => unreachable!(),
+            }
+            jmp_label(e, done);
+            e.bind(idiv);
+            e.u8(0x48);
+            e.u8(0x99); // cqo
+            idiv_rcx(e);
+            match inst {
+                Inst::Div => store_disp8_r15(e, 0, RAX),
+                Inst::Mod => store_disp8_r15(e, 0, RDX),
+                _ => unreachable!(),
+            }
+            e.bind(done);
+            add_imm8(e, R15, 8); // net: 2 popped, 1 pushed
+        }
+        Inst::Eq | Inst::Lt | Inst::Gt => {
+            dpop2(e, d);
+            load_disp8_r15(e, RAX, 0);
+            load_disp8_r15(e, RCX, 8);
+            xor_rr(e, RDX, RDX);
+            cmp_rr(e, RAX, RCX);
+            let cc = match inst {
+                Inst::Eq => 0x94, // sete
+                Inst::Lt => 0x9C, // setl
+                _ => 0x9F,       // setg
+            };
+            e.u8(0x0F);
+            e.u8(cc);
+            e.u8(0xC2 | (RDX & 7)); // setcc dl
+            neg_reg(e, RDX);
+            store_disp8_r15(e, 0, RDX);
+            add_imm8(e, R15, 8); // net: 2 popped, 1 pushed
+        }
+        Inst::ZeroEq => {
+            dpop_rax(e, d);
+            xor_rr(e, RCX, RCX);
+            test_rr(e, RAX, RAX);
+            e.u8(0x0F);
+            e.u8(0x94);
+            e.u8(0xC1); // sete cl
+            neg_reg(e, RCX);
+            store_disp8_r15(e, 0, RCX);
+            add_imm8(e, R15, 8); // net: 1 popped, 1 pushed
+        }
+        Inst::Load64 => {
+            dpop_rax(e, d);
+            mov_rr(e, RSI, RAX);
+            mov_rr(e, RCX, R14);
+            sub_imm8(e, RCX, 8);
+            cmp_rr(e, RAX, RCX);
+            jcc_label(e, CC_A, d.mem); // unsigned: addr > ram_len-8
+            load_index_r13(e, RCX, RAX);
+            dpush_reg(e, RCX, d);
+        }
+        Inst::Load8 => {
+            dpop_rax(e, d);
+            mov_rr(e, RSI, RAX);
+            mov_rr(e, RCX, R14);
+            sub_imm8(e, RCX, 1);
+            cmp_rr(e, RAX, RCX);
+            jcc_label(e, CC_A, d.mem);
+            movzx_index_r13_rcx(e);
+            dpush_reg(e, RCX, d);
+        }
+        Inst::Store64 => {
+            dpop2(e, d);
+            load_disp8_r15(e, RCX, 0); // addr
+            load_disp8_r15(e, RAX, 8); // val
+            mov_rr(e, RSI, RCX);
+            mov_rr(e, RDX, R14);
+            sub_imm8(e, RDX, 8);
+            cmp_rr(e, RCX, RDX);
+            jcc_label(e, CC_A, d.mem);
+            store_index_r13_rax(e, RCX);
+        }
+        Inst::Store8 => {
+            dpop2(e, d);
+            load_disp8_r15(e, RCX, 0);
+            load_disp8_r15(e, RAX, 8);
+            mov_rr(e, RSI, RCX);
+            mov_rr(e, RDX, R14);
+            sub_imm8(e, RDX, 1);
+            cmp_rr(e, RCX, RDX);
+            jcc_label(e, CC_A, d.mem);
+            store_index_r13_al(e, RCX);
+        }
+        Inst::Call(callee) => {
+            load_rtfield(e, RCX, rtoff::RS_BASE);
+            cmp_rr(e, 4, RCX); // cmp rsp, rcx
+            jcc_label(e, CC_BE, d.rs_over); // rsp <= base: region full
+            call_label(e, *callee as u32);
+        }
+        Inst::Ret => {
+            e.u8(0xC3);
+        }
+        Inst::Branch(o) => {
+            let t = branch_target(pc, *o, body);
+            jmp_label(e, inst_lab[w][t]);
+        }
+        Inst::ZeroBranch(o) => {
+            dpop_rax(e, d);
+            test_rr(e, RAX, RAX);
+            let t = branch_target(pc, *o, body);
+            jcc_label(e, CC_E, inst_lab[w][t]);
+        }
+        Inst::Emit => {
+            dpop_rax(e, d);
+            arg1_val(e, cx, RAX);
+            call_helper(e, cx, helpers::EMIT);
+        }
+        Inst::Key => {
+            arg0_rt(e, cx);
+            call_helper(e, cx, helpers::KEY);
+            dpush_reg(e, RAX, d);
+        }
+        Inst::Bye => {
+            arg0_rt(e, cx);
+            call_helper(e, cx, helpers::BYE);
+            e.u8(0x0F);
+            e.u8(0x0B); // ud2 (bye never returns)
+        }
+        Inst::OpenFile => {
+            need_ds(e, d, 24);
+            load_disp8_r15(e, RSI, 0); // addr
+            load_disp8_r15(e, RCX, 8); // len
+            load_disp8_r15(e, RDX, 16); // mode
+            range_check(e, d);
+            lea_rax_r13_rsi(e); // rax = ram_base + addr
+            // args: (rt, path_ptr, len, mode)
+            if cx.win {
+                mov_rr(e, R9, RDX); // mode
+                mov_rr(e, R8, RCX); // len
+                mov_rr(e, RDX, RAX); // ptr
+                mov_rr(e, RCX, R12); // rt
+            } else {
+                mov_rr(e, R8, RDX); // mode
+                mov_rr(e, RDX, RCX); // len
+                mov_rr(e, RCX, R8); // mode -> rcx
+                mov_rr(e, RSI, RAX); // ptr
+                mov_rr(e, RDI, R12); // rt
+            }
+            call_helper(e, cx, helpers::OPEN_FILE);
+            dpush_reg(e, RAX, d);
+        }
+        Inst::ReadFile | Inst::WriteFile => {
+            need_ds(e, d, 24);
+            load_disp8_r15(e, RCX, 0); // fd
+            load_disp8_r15(e, RSI, 8); // addr
+            load_disp8_r15(e, RDX, 16); // len
+            range_check(e, d);
+            lea_rax_r13_rsi(e); // rax = ram_base + addr
+            // args: (rt, fd, buf, len)
+            if cx.win {
+                mov_rr(e, R9, RDX); // len
+                mov_rr(e, R8, RAX); // buf
+                mov_rr(e, RDX, RCX); // fd
+                mov_rr(e, RCX, R12); // rt
+            } else {
+                mov_rr(e, R8, RDX); // len
+                mov_rr(e, RDX, RAX); // buf
+                mov_rr(e, RSI, RCX); // fd
+                mov_rr(e, RDI, R12); // rt
+            }
+            let slot = match inst {
+                Inst::ReadFile => helpers::READ_FILE,
+                _ => helpers::WRITE_FILE,
+            };
+            call_helper(e, cx, slot);
+            dpush_reg(e, RAX, d);
+        }
+        Inst::CloseFile => {
+            dpop_rax(e, d);
+            arg1_val(e, cx, RAX);
+            call_helper(e, cx, helpers::CLOSE_FILE);
+        }
+        Inst::Alloc => {
+            dpop_rax(e, d);
+            arg1_val(e, cx, RAX);
+            call_helper(e, cx, helpers::ALLOC);
+            load_rtfield(e, R14, rtoff::RAM_LEN); // helper may have grown RAM
+            cmp_reg_m1(e, RAX);
+            jcc_label(e, CC_E, d.oom);
+            dpush_reg(e, RAX, d);
+        }
+        Inst::Free => {
+            dpop_rax(e, d);
+        }
+        Inst::DlOpen => {
+            need_ds(e, d, 16);
+            load_disp8_r15(e, RSI, 0); // addr
+            load_disp8_r15(e, RCX, 8); // len
+            range_check(e, d);
+            lea_rax_r13_rsi(e);
+            // args: (rt, name_ptr, len)
+            if cx.win {
+                mov_rr(e, R8, RCX); // len
+                mov_rr(e, RDX, RAX); // ptr
+                mov_rr(e, RCX, R12); // rt
+            } else {
+                mov_rr(e, RDX, RCX); // len
+                mov_rr(e, RSI, RAX); // ptr
+                mov_rr(e, RDI, R12); // rt
+            }
+            call_helper(e, cx, helpers::DL_OPEN);
+            dpush_reg(e, RAX, d);
+        }
+        Inst::DlSym => {
+            need_ds(e, d, 24);
+            load_disp8_r15(e, RCX, 0); // handle
+            load_disp8_r15(e, RSI, 8); // addr
+            load_disp8_r15(e, RDX, 16); // len
+            range_check(e, d);
+            lea_rax_r13_rsi(e);
+            // args: (rt, handle, sym_ptr, len)
+            if cx.win {
+                mov_rr(e, R9, RDX); // len
+                mov_rr(e, RDX, RCX); // handle
+                mov_rr(e, R8, RAX); // ptr
+                mov_rr(e, RCX, R12); // rt
+            } else {
+                mov_rr(e, R8, RDX); // len
+                mov_rr(e, RDX, RAX); // ptr
+                mov_rr(e, RSI, RCX); // handle
+                mov_rr(e, RCX, R8); // len -> rcx
+                mov_rr(e, RDI, R12); // rt
+            }
+            call_helper(e, cx, helpers::DL_SYM);
+            dpush_reg(e, RAX, d);
+        }
+        Inst::FfiCall(n) => {
+            let n = *n as usize;
+            assert!(n <= 8, "FfiCall arity above MAX_FFI_ARGS");
+            for i in (0..n).rev() {
+                dpop_rax(e, d);
+                store_rtfield_scratch(e, i, RAX);
+            }
+            dpop_rax(e, d); // f
+            // args: (rt, f, n)
+            if cx.win {
+                mov_reg_imm(e, R8, n as i64);
+                mov_rr(e, RDX, RAX); // f
+                mov_rr(e, RCX, R12); // rt
+            } else {
+                mov_reg_imm(e, RDX, n as i64);
+                mov_rr(e, RSI, RAX); // f
+                mov_rr(e, RDI, R12); // rt
+            }
+            call_helper(e, cx, helpers::FFI_CALL);
+            dpush_reg(e, RAX, d);
+        }
+    }
+}
+
+fn branch_target(pc: usize, off: i32, body: &[Inst]) -> usize {
+    let t = pc as i64 + 1 + off as i64;
+    assert!(t >= 0 && (t as usize) < body.len(), "branch out of word body");
+    t as usize
+}
+
+// ---------------------------------------------------------------------------
+// stack checks (exact engine parity)
+// ---------------------------------------------------------------------------
+
+/// Require `bytes` bytes of data stack (underflow otherwise).
+/// `bytes` must be a positive multiple of 8.
+fn need_ds(e: &mut Emitter, d: &Dies, bytes: i8) {
+    sub_imm8(e, R15, bytes);
+    load_rtfield(e, RCX, rtoff::DS_BASE);
+    cmp_rr(e, R15, RCX);
+    jcc_label(e, CC_B, d.ds_under);
+}
+
+/// Pop one cell into rax (underflow-checked).
+fn dpop_rax(e: &mut Emitter, d: &Dies) {
+    need_ds(e, d, 8);
+    load_disp8_r15(e, RAX, 0);
+}
+
+/// Pop two cells (underflow-checked); caller loads them afterwards.
+fn dpop2(e: &mut Emitter, d: &Dies) {
+    need_ds(e, d, 16);
+}
+
+/// Push a register (overflow-checked).
+fn dpush_reg(e: &mut Emitter, reg: u8, d: &Dies) {
+    load_rtfield(e, RDX, rtoff::DS_LIMIT);
+    cmp_rr(e, R15, RDX);
+    jcc_label(e, CC_AE, d.ds_over);
+    store_disp8_r15(e, 0, reg);
+    add_imm8(e, R15, 8);
+}
+
+/// Return-stack pop precondition (underflow otherwise): rsp must be below
+/// the region top. The region top is `RS_BASE + RETURN_STACK_BYTES`.
+fn rs_pop_check(e: &mut Emitter, d: &Dies) {
+    load_rtfield(e, RCX, rtoff::RS_BASE);
+    add_imm32(e, RCX, limits::RETURN_STACK_BYTES as i32);
+    cmp_rr(e, 4, RCX); // cmp rsp, rcx
+    jcc_label(e, CC_AE, d.rs_under);
+}
+
+/// `addr` is in rsi, `len` is in rcx. Mirror of the engine's
+/// `check_range(addr, len)`: negative addr dies with the addr; then
+/// `addr + len > ram_len` dies with the addr (unsigned add).
+fn range_check(e: &mut Emitter, d: &Dies) {
+    test_rr(e, RSI, RSI);
+    jcc_label(e, CC_S, d.mem); // js: negative sign flag -> out of bounds
+    mov_rr(e, RAX, RCX);
+    alu_rr(e, OP_ADD, RAX, RSI); // rax = len + addr (no wrap: both < 2^63)
+    cmp_rr(e, RAX, R14);
+    jcc_label(e, CC_A, d.mem); // unsigned > ram_len
+}
+
+// ---------------------------------------------------------------------------
+// ABI arg setup
+// ---------------------------------------------------------------------------
+
+/// First arg = rt pointer.
+fn arg0_rt(e: &mut Emitter, cx: &Cx) {
+    if cx.win {
+        mov_rr(e, RCX, R12);
+    } else {
+        mov_rr(e, RDI, R12);
+    }
+}
+
+/// (rt, value-in-reg).
+fn arg1_val(e: &mut Emitter, cx: &Cx, reg: u8) {
+    arg0_rt(e, cx);
+    if cx.win {
+        mov_rr(e, RDX, reg);
+    } else {
+        mov_rr(e, RSI, reg);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// helper call with dynamic alignment
+// ---------------------------------------------------------------------------
+
+/// `call [r12 + 8*slot]`, keeping rsp 16-aligned at the callee and
+/// reserving the Win64 shadow space. r12-r15 survive (callee-saved);
+/// rax/rcx/rdx/rsi/rdi/r8-r11 do not (caller-saved).
+fn call_helper(e: &mut Emitter, cx: &Cx, slot: u32) {
+    // TEMPORARY DEBUG PROBE: mov [r12 + PROBE2_SP], rsp
+    e.u8(0x49); // REX.W + B(r12)
+    e.u8(0x89); // mov
+    e.u8(0xA4); // modrm(10, rsp(4), 100) + SIB
+    e.u8(0x24);
+    e.bytes(&rtoff::PROBE2_SP.to_le_bytes());
+    // rsp is parked in rbx: callee-saved in SysV and Win64, so the helper
+    // preserves it, and never otherwise used by the generated code (rax
+    // would be clobbered by the call itself).
+    e.u8(0x48); // mov rbx, rsp
+    e.u8(0x89);
+    e.u8(0xDC);
+    and_rsp_neg16(e);
+    if cx.win {
+        sub_imm8(e, 4, 32); // shadow space
+    }
+    // call [r12 + disp32]
+    e.u8(0x41);
+    e.u8(0xFF);
+    e.u8(0x94);
+    e.u8(0x24);
+    e.bytes(&((slot as u32) * 8).to_le_bytes());
+    e.u8(0x48); // mov rsp, rbx
+    e.u8(0x8B);
+    e.u8(0xE3);
+}
+
+// ---------------------------------------------------------------------------
+// encoding helpers
+// ---------------------------------------------------------------------------
+
 fn rex(w: bool, r: bool, x: bool, b: bool) -> u8 {
     0x40 | ((w as u8) << 3) | ((r as u8) << 2) | ((x as u8) << 1) | b as u8
 }
@@ -84,145 +655,245 @@ fn modrm(modf: u8, reg: u8, rm: u8) -> u8 {
     (modf << 6) | ((reg & 7) << 3) | (rm & 7)
 }
 
-/// modrm for a register-operand encoding (mod=11).
+/// modrm for register-operand encoding (mod=11).
 fn rr(dst: u8, src: u8) -> u8 {
     modrm(0b11, src, dst)
 }
 
+/// REX for a two-register op: reg field = src, r/m field = dst.
 fn rex2(w: bool, dst: u8, src: u8) -> u8 {
     rex(w, src >= 8, false, dst >= 8)
 }
 
-fn rex2_w(w: bool, dst: u8, src: u8) -> u8 {
-    rex(w, src >= 8, false, dst >= 8)
-}
-
-// r/m64 = [base + disp8] with SIB (needed for rsp/r12/r13..15 patterns).
-// `index` = None means no index (index field = 100).
-fn mem_sib(e: &mut Emitter, w: bool, reg: u8, base: u8, disp: i8) {
-    let rm: u8 = 0b100; // SIB follows
-    let sib: u8 = (0 << 6) | (0b100 << 3) | (base & 7);
-    e.u8(rex(w, reg >= 8, false, base >= 8));
-    e.u8(0x8B); // MOV r64, r/m64
-    e.u8(modrm(0b01, reg, rm));
-    e.u8(sib);
-    e.u8(disp as u8);
-}
-
-/// MOV reg, [base + disp8]
-fn load_disp8(e: &mut Emitter, reg: u8, base: u8, disp: i8) {
-    mem_sib(e, true, reg, base, disp);
-}
-
-/// MOV [base + disp8], reg
-fn store_disp8(e: &mut Emitter, base: u8, disp: i8, src: u8) {
-    let sib: u8 = (0 << 6) | (0b100 << 3) | (base & 7);
-    e.u8(rex(true, src >= 8, false, base >= 8));
-    e.u8(0x89); // MOV r/m64, r64
-    e.u8(modrm(0b01, src, 0b100));
-    e.u8(sib);
-    e.u8(disp as u8);
-}
-
-/// MOV reg, [base] where base is a plain register (rsp/rbp usable).
-fn load_mem0(e: &mut Emitter, reg: u8, base: u8) {
-    if base == RSP {
-        e.u8(rex(true, reg >= 8, false, false));
-        e.u8(0x8B);
-        e.u8(modrm(0b00, reg, 0b100));
-        e.u8(0x24); // SIB: base=rsp, no index
-    } else if base == RBP || base >= R13 {
-        load_disp8(e, reg, base, 0);
-    } else {
-        e.u8(rex(true, reg >= 8, false, base >= 8));
-        e.u8(0x8B);
-        e.u8(modrm(0b00, reg, base));
-    }
-}
-
-/// MOV reg, [base + index]
-fn load_base_index(e: &mut Emitter, reg: u8, base: u8, index: u8) {
-    // base=r13 (0b101 in mod=00 means disp32), so use disp8=0 form.
-    let sib = (0 << 6) | ((index & 7) << 3) | (base & 7);
-    e.u8(rex(true, reg >= 8, index >= 8, base >= 8));
-    e.u8(0x8B);
-    e.u8(modrm(0b01, reg, 0b100));
-    e.u8(sib);
-    e.u8(0);
-}
-
-/// MOV [base + index], reg
-fn store_base_index(e: &mut Emitter, base: u8, index: u8, src: u8) {
-    let sib = (0 << 6) | ((index & 7) << 3) | (base & 7);
-    e.u8(rex(true, src >= 8, index >= 8, base >= 8));
-    e.u8(0x89);
-    e.u8(modrm(0b01, src, 0b100));
-    e.u8(sib);
-    e.u8(0);
-}
-
-/// MOV reg, reg (64-bit)
+/// mov dst, src (64-bit).
 fn mov_rr(e: &mut Emitter, dst: u8, src: u8) {
     e.u8(rex2(true, dst, src));
     e.u8(0x89);
     e.u8(rr(dst, src));
 }
 
-/// MOV reg, imm64
-fn mov_ri64(e: &mut Emitter, reg: u8, imm: i64) {
-    e.u8(rex(true, false, false, reg >= 8));
-    e.u8(0xB8 + (reg & 7));
-    e.bytes(&imm.to_le_bytes());
+/// mov reg, imm (smallest encoding that fits).
+fn mov_reg_imm(e: &mut Emitter, reg: u8, imm: i64) {
+    if imm >= i32::MIN as i64 && imm <= i32::MAX as i64 {
+        e.u8(rex(true, false, false, reg >= 8));
+        e.u8(0xC7);
+        e.u8(rr(reg, 0));
+        e.bytes(&(imm as i32).to_le_bytes());
+    } else {
+        e.u8(rex(true, false, false, reg >= 8));
+        e.u8(0xB8 + (reg & 7));
+        e.bytes(&imm.to_le_bytes());
+    }
 }
 
-/// MOV reg, imm32 (sign-extended)
-fn mov_ri32(e: &mut Emitter, reg: u8, imm: i32) {
-    e.u8(rex(true, false, false, reg >= 8));
+/// mov reg, [r15 + disp8]   (REX.B for r15)
+fn load_disp8_r15(e: &mut Emitter, reg: u8, disp: i8) {
+    e.u8(rex(true, reg >= 8, false, true));
+    e.u8(0x8B);
+    e.u8(modrm(0b01, reg, 7));
+    e.u8(disp as u8);
+}
+
+/// mov [r15 + disp8], reg
+fn store_disp8_r15(e: &mut Emitter, disp: i8, src: u8) {
+    e.u8(rex(true, src >= 8, false, true));
+    e.u8(0x89);
+    e.u8(modrm(0b01, src, 7));
+    e.u8(disp as u8);
+}
+
+/// mov qword [r15 + disp8], imm32 (C7 /0 with disp8)
+fn store_imm_r15(e: &mut Emitter, disp: i8, imm: i32) {
+    e.u8(rex(true, false, false, true));
     e.u8(0xC7);
-    e.u8(rr(reg, 0));
+    e.u8(modrm(0b01, 0, 7));
+    e.u8(disp as u8);
     e.bytes(&imm.to_le_bytes());
 }
 
-/// ALU op r/m64, r64 (opcode given, /r with reg in reg field)
+/// mov reg, [r12 + disp32]  (REX.B for r12, SIB required)
+fn load_rtfield(e: &mut Emitter, reg: u8, off: u32) {
+    e.u8(rex(true, reg >= 8, false, true));
+    e.u8(0x8B);
+    e.u8(modrm(0b10, reg, 0b100));
+    e.u8(0x24);
+    e.bytes(&off.to_le_bytes());
+}
+
+/// mov [r12 + SCRATCH + 8*i], reg
+fn store_rtfield_scratch(e: &mut Emitter, i: usize, reg: u8) {
+    let off = rtoff::SCRATCH + (i as u32) * 8;
+    e.u8(rex(true, reg >= 8, false, true));
+    e.u8(0x89);
+    e.u8(modrm(0b10, reg, 0b100));
+    e.u8(0x24);
+    e.bytes(&off.to_le_bytes());
+}
+
+/// mov rcx, [r13 + rax]  (index=rax, base=r13)
+fn load_index_r13(e: &mut Emitter, reg: u8, index: u8) {
+    e.u8(rex(true, reg >= 8, index >= 8, true));
+    e.u8(0x8B);
+    e.u8(modrm(0b00, reg, 0b100));
+    e.u8((index & 7) << 3 | 5); // SIB: base = r13 (REX.B), no scale
+}
+
+/// movzx ecx, byte [r13 + rax]
+fn movzx_index_r13_rcx(e: &mut Emitter) {
+    e.u8(rex(false, false, false, true));
+    e.u8(0x0F);
+    e.u8(0xB6);
+    e.u8(modrm(0b00, RCX, 0b100));
+    e.u8(5); // SIB: index=rax, base=r13
+}
+
+/// mov [r13 + rcx], rax
+fn store_index_r13_rax(e: &mut Emitter, index: u8) {
+    e.u8(rex(true, false, index >= 8, true));
+    e.u8(0x89);
+    e.u8(modrm(0b00, RAX, 0b100));
+    e.u8((index & 7) << 3 | 5);
+}
+
+/// mov [r13 + rcx], al
+fn store_index_r13_al(e: &mut Emitter, index: u8) {
+    e.u8(rex(false, false, index >= 8, true));
+    e.u8(0x88);
+    e.u8(modrm(0b00, RAX, 0b100));
+    e.u8((index & 7) << 3 | 5);
+}
+
+/// lea rax, [r13 + rsi]
+fn lea_rax_r13_rsi(e: &mut Emitter) {
+    e.u8(rex(true, false, false, true));
+    e.u8(0x8D);
+    e.u8(modrm(0b00, RAX, 0b100));
+    e.u8((RSI & 7) << 3 | 5);
+}
+
+/// mov rax, [rsp]
+fn load_rsp_rax(e: &mut Emitter) {
+    e.u8(0x48);
+    e.u8(0x8B);
+    e.u8(0x04);
+    e.u8(0x24);
+}
+
+/// mov [rsp], rax
+fn store_rsp_rax(e: &mut Emitter) {
+    e.u8(0x48);
+    e.u8(0x89);
+    e.u8(0x04);
+    e.u8(0x24);
+}
+
+/// alu r/m64, r64 (opcodes 01/09/21/29/31/39)
 fn alu_rr(e: &mut Emitter, op: u8, dst: u8, src: u8) {
     e.u8(rex2(true, dst, src));
     e.u8(op);
     e.u8(rr(dst, src));
 }
 
-/// ALU op r/m64, imm8 (83 /x ib): x = the /digit of the op.
-fn alu_ri8(e: &mut Emitter, ext: u8, dst: u8, imm: i8) {
-    e.u8(rex(true, false, false, dst >= 8));
-    e.u8(0x83);
-    e.u8(rr(dst, ext));
-    e.u8(imm as u8);
-}
-
-/// CMP r/m64, r64
-fn cmp_rr(e: &mut Emitter, a: u8, b: u8) {
-    alu_rr(e, OP_CMP, a, b);
-}
-
-fn add_rr(e: &mut Emitter, dst: u8, src: u8) {
-    alu_rr(e, OP_ADD, dst, src);
-}
-
-fn sub_rr(e: &mut Emitter, dst: u8, src: u8) {
-    alu_rr(e, OP_SUB, dst, src);
+/// imul r64, r/m64 (0F AF /r) — here imul dst, src (reg,reg)
+fn imul_rr(e: &mut Emitter, dst: u8, src: u8) {
+    e.u8(rex2(true, dst, src));
+    e.u8(0x0F);
+    e.u8(0xAF);
+    e.u8(rr(dst, src));
 }
 
 fn xor_rr(e: &mut Emitter, dst: u8, src: u8) {
-    alu_rr(e, OP_XOR, dst, src);
+    alu_rr(e, 0x31, dst, src);
 }
 
-/// JMP rel32
+fn cmp_rr(e: &mut Emitter, dst: u8, src: u8) {
+    alu_rr(e, OP_CMP, dst, src);
+}
+
+fn test_rr(e: &mut Emitter, a: u8, b: u8) {
+    e.u8(rex2(true, a, b));
+    e.u8(0x85);
+    e.u8(rr(a, b));
+}
+
+fn sub_imm8(e: &mut Emitter, dst: u8, imm: i8) {
+    e.u8(rex(true, false, false, dst >= 8));
+    e.u8(0x83);
+    e.u8(rr(dst, 5)); // /5 = sub
+    e.u8(imm as u8);
+}
+
+fn add_imm8(e: &mut Emitter, dst: u8, imm: i8) {
+    e.u8(rex(true, false, false, dst >= 8));
+    e.u8(0x83);
+    e.u8(rr(dst, 0)); // /0 = add
+    e.u8(imm as u8);
+}
+
+fn add_imm32(e: &mut Emitter, dst: u8, imm: i32) {
+    e.u8(rex(true, false, false, dst >= 8));
+    e.u8(0x81);
+    e.u8(rr(dst, 0));
+    e.bytes(&imm.to_le_bytes());
+}
+
+fn and_rsp_neg16(e: &mut Emitter) {
+    e.u8(0x48);
+    e.u8(0x83);
+    e.u8(0xE4);
+    e.u8(0xF0);
+}
+
+fn sub_rsp_8(e: &mut Emitter) {
+    e.u8(0x48);
+    e.u8(0x83);
+    e.u8(0xEC);
+    e.u8(0x08);
+}
+
+fn add_rsp(e: &mut Emitter, imm: i8) {
+    e.u8(0x48);
+    e.u8(0x83);
+    e.u8(0xC4);
+    e.u8(imm as u8);
+}
+
+fn neg_reg(e: &mut Emitter, reg: u8) {
+    e.u8(rex(true, false, false, reg >= 8));
+    e.u8(0xF7);
+    e.u8(rr(reg, 3)); // /3 = neg
+}
+
+fn cmp_reg_m1(e: &mut Emitter, reg: u8) {
+    e.u8(rex(true, false, false, reg >= 8));
+    e.u8(0x83);
+    e.u8(rr(reg, 7)); // /7 = cmp, imm8
+    e.u8(0xFF);
+}
+
+fn cmp_rcx_m1(e: &mut Emitter) {
+    cmp_reg_m1(e, RCX);
+}
+
+fn shift_cl(e: &mut Emitter, ext: u8) {
+    // shl/shr rax, cl — REX.W + D3 /ext
+    e.u8(0x48);
+    e.u8(0xD3);
+    e.u8(rr(RAX, ext));
+}
+
+fn idiv_rcx(e: &mut Emitter) {
+    e.u8(0x48);
+    e.u8(0xF7);
+    e.u8(rr(RCX, 7)); // /7 = idiv
+}
+
 fn jmp_label(e: &mut Emitter, label: u32) {
     e.u8(0xE9);
     e.fix(PatchKind::X86Rel32, PatchTarget::Label(label));
     e.u32le(0);
 }
 
-/// Jcc rel32 (long form)
 fn jcc_label(e: &mut Emitter, cc: u8, label: u32) {
     e.u8(0x0F);
     e.u8(0x80 + cc);
@@ -230,127 +901,8 @@ fn jcc_label(e: &mut Emitter, cc: u8, label: u32) {
     e.u32le(0);
 }
 
-/// CALL rel32
 fn call_label(e: &mut Emitter, label: u32) {
     e.u8(0xE8);
     e.fix(PatchKind::X86Rel32, PatchTarget::Label(label));
     e.u32le(0);
-}
-
-/// CALL r64
-fn call_reg(e: &mut Emitter, reg: u8) {
-    e.u8(rex(false, false, false, reg >= 8));
-    e.u8(0xFF);
-    e.u8(rr(reg, 2)); // /2
-}
-
-fn ret(e: &mut Emitter) {
-    e.u8(0xC3);
-}
-
-fn push_r(e: &mut Emitter, reg: u8) {
-    e.u8(0x50 + (reg & 7) | if reg >= 8 { 0x41 } else { 0 });
-    // NOTE: the | above binds wrong for reg >= 8; fixed below.
-}
-
-/// PUSH r64 (correct REX prefix handling)
-fn push64(e: &mut Emitter, reg: u8) {
-    if reg >= 8 {
-        e.u8(0x41);
-    }
-    e.u8(0x50 + (reg & 7));
-}
-
-fn pop64(e: &mut Emitter, reg: u8) {
-    if reg >= 8 {
-        e.u8(0x41);
-    }
-    e.u8(0x58 + (reg & 7));
-}
-
-/// MOVZX/MOVSX: movsx r64, r/m8 (48 0F BE /r)
-fn movsx_r64_r8(e: &mut Emitter, dst: u8, src: u8) {
-    e.u8(rex(true, dst >= 8, false, src >= 8));
-    e.u8(0x0F);
-    e.u8(0xBE);
-    e.u8(rr(dst, src));
-}
-
-/// MOV r/m8, r8 (88 /r)
-fn mov_r8_r8(e: &mut Emitter, dst: u8, src: u8) {
-    e.u8(rex(false, src >= 8, false, dst >= 8));
-    e.u8(0x88);
-    e.u8(rr(dst, src));
-}
-
-/// MOV r/m8, imm8 (C6 /0)
-fn mov_r8_imm8(e: &mut Emitter, dst: u8, imm: u8) {
-    e.u8(rex(false, false, false, dst >= 8));
-    e.u8(0xC6);
-    e.u8(rr(dst, 0));
-    e.u8(imm);
-}
-
-// ----- Forth stack primitives (with exact error checks) --------------------
-
-/// Pop the top of the data stack into `reg`: sub r15,8; check underflow;
-/// load.
-fn dpop(e: &mut Emitter, reg: u8) {
-    alu_ri8(e, 5 /*sub*/, R15, 8);
-    load_disp8(e, RCX, R12, rtoff::DS_BASE as i8);
-    cmp_rr(e, R15, RCX);
-    let err = e.label();
-    jcc_label(e, CC_B, err);
-    // fallthrough
-    let ok = e.label();
-    e.bind(ok);
-    {
-        // placeholder; replaced below
-    }
-    let _ = ok;
-    load_disp8(e, RCX, R12, 0); // fixme
-    let _ = err;
-    todo_out(e, reg, err);
-}
-
-/// The shared tail of `dpop`: load the value and land the error path.
-/// (Kept as a separate fn because Rust closures over &mut Emitter plus
-/// labels get tangled; the label order in dpop is: error code AFTER the
-/// ok path, with a jmp over it.)
-fn todo_out(e: &mut Emitter, reg: u8, err: u32) {
-    load_mem0(e, reg, R15);
-    let _ = err;
-}
-
-/// Pop two: r15 -= 16, underflow check, a -> reg_a, b -> reg_b.
-fn dpop2(e: &mut Emitter, _reg_a: u8, _reg_b: u8) {
-    todo!("handled inline in binary op emitter");
-}
-
-/// Push `reg`: overflow check then store+advance.
-fn dpush_reg(e: &mut Emitter, reg: u8) {
-    load_disp8(e, RCX, R12, rtoff::DS_LIMIT as i8);
-    cmp_rr(e, R15, RCX);
-    jcc_label(e, CC_AE, label_of(e, "ovf"));
-    store_mem0(e, R15, reg);
-    alu_ri8(e, 0 /*add*/, R15, 8);
-}
-
-fn store_mem0(e: &mut Emitter, base: u8, src: u8) {
-    if base == RSP {
-        e.u8(rex(true, src >= 8, false, false));
-        e.u8(0x89);
-        e.u8(modrm(0b00, src, 0b100));
-        e.u8(0x24);
-    } else if base == RBP || base >= R13 {
-        store_disp8(e, base, 0, src);
-    } else {
-        e.u8(rex(true, src >= 8, false, base >= 8));
-        e.u8(0x89);
-        e.u8(modrm(0b00, src, base));
-    }
-}
-
-fn label_of(_e: &mut Emitter, _which: &str) -> u32 {
-    todo!("per-body error labels")
 }
