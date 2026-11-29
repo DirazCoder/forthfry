@@ -170,17 +170,21 @@ fn emit_inst(
         Inst::Drop => {
             dpop_reg(e, X0, d);
         }
+        // need_ds pops the cells (x28 -= N); the values still live at
+        // [x28 .. x28 + N). Read, shuffle in place, restore the depth.
         Inst::Swap => {
-            need_ds(e, d, 16);
+            need_ds(e, d, 16); // a at 0, b at 8
             ldr_x28_off(e, X0, 8); // b
             ldr_x28_off(e, X1, 0); // a
             str_x28_off(e, 8, X1);
-            str_x28_off(e, 0, X0);
+            str_x28_off(e, 0, X0); // ( -- b a )
+            add_imm(e, X28, X28, 16);
         }
         Inst::Over => {
-            need_ds(e, d, 16);
+            need_ds(e, d, 16); // a at 0, b at 8
             ldr_x28_off(e, X0, 0); // a (deepest)
-            dpush_reg(e, X0, d);
+            add_imm(e, X28, X28, 16); // restore a b
+            dpush_reg(e, X0, d); // ( -- a b a )
         }
         Inst::Rot => {
             need_ds(e, d, 24);
@@ -190,7 +194,8 @@ fn emit_inst(
             ldr_x28_off(e, X2, 16); // c
             str_x28_off(e, 0, X1);
             str_x28_off(e, 8, X2);
-            str_x28_off(e, 16, X0);
+            str_x28_off(e, 16, X0); // ( -- b c a )
+            add_imm(e, X28, X28, 24);
         }
         Inst::ToR => {
             dpop_reg(e, X0, d);
@@ -301,10 +306,12 @@ fn emit_inst(
             ldrb_index(e, X1, X27, X0);
             dpush_reg(e, X1, d);
         }
+        // Forth ( x addr -- ): addr is the TOP cell ([x28+8] after the
+        // pop), x the deeper one ([x28+0]).
         Inst::Store64 => {
             need_ds(e, d, 16);
-            ldr_x28_off(e, X0, 0); // addr
-            ldr_x28_off(e, X1, 8); // val
+            ldr_x28_off(e, X0, 8); // addr (top)
+            ldr_x28_off(e, X1, 0); // val (deep)
             sub_imm(e, X16, X26, 8);
             cmp_rr(e, X0, X16);
             bcond_label(e, HI, d.mem);
@@ -312,8 +319,8 @@ fn emit_inst(
         }
         Inst::Store8 => {
             need_ds(e, d, 16);
-            ldr_x28_off(e, X0, 0);
-            ldr_x28_off(e, X1, 8);
+            ldr_x28_off(e, X0, 8); // addr (top)
+            ldr_x28_off(e, X1, 0); // val (deep)
             sub_imm(e, X16, X26, 1);
             cmp_rr(e, X0, X16);
             bcond_label(e, HI, d.mem);

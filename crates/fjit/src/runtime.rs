@@ -90,11 +90,6 @@ fn flush_and_die(rt: &mut RtState, err: RunError) -> ! {
 // ---------------------------------------------------------------------------
 
 pub extern "C" fn h_emit(rt: *mut RtState, c: i64) {
-    extern "C" {
-        fn write(fd: i32, buf: *const u8, n: usize) -> isize;
-    }
-    let msg: [u8; 10] = *b"[emit M1]\n";
-    unsafe { write(2, msg.as_ptr(), msg.len()) };
     let rt = unsafe { &mut *rt };
     rt.host().emit((c & 0xFF) as u8);
 }
@@ -312,11 +307,4 @@ mod tests {
         let oom = h_alloc(&mut rt, -1);
         assert_eq!(oom, -1);
     }
-}
-
-#[cfg(all(target_arch = "x86_64", unix))]
-fn ret_addr() -> *const u8 {
-    let p: *const u8;
-    unsafe { core::arch::asm!("mov {p}, [rsp + 0x40]", p = out(reg) p) };
-    p
 }

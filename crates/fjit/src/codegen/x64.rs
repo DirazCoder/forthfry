@@ -27,7 +27,13 @@ use super::{helpers, rtoff, Emitter, Os, PatchKind, PatchTarget, Target};
 use forth_core::ir::limits;
 use forth_core::ir::{Inst, Program};
 
-// Registers (encoding order rax=0..r15=15).
+// Registers: encoding numbers 0..15 (rax=0, rcx=1, rdx=2, rbx=3, rsp=4,
+// rbp=5, rsi=6, rdi=7, r8..r15=8..15). NOTE: several helpers below take the
+// REX-decoded 0..7 slot of these numbers (rex2/rr mask with &7), so only the
+// low 3 bits are significant there — but REX emission tests `>= 8`, and the
+// indexed-RAM forms below REQUIRE the true 0-based encoding (r13=5, r14=6).
+// The old values (13/14 for r13/r14) silently produced wrong SIB indexes
+// and wrong register moves — keep these exact.
 const RAX: u8 = 0;
 const RCX: u8 = 1;
 const RDX: u8 = 2;
@@ -36,9 +42,17 @@ const RDI: u8 = 7;
 const R8: u8 = 8;
 const R9: u8 = 9;
 const R12: u8 = 12;
+/// r13/r14 as 0..7 REX-decoded slot numbers (13&7=5, 14&7=6) for SIB
+/// index/base fields where the REX bits are emitted explicitly.
+const R13_IDX: u8 = 5; // = 13 & 7 (r13, with REX.B)
+const R14_IDX: u8 = 6; // = 14 & 7 (r14, with REX.X/B)
 const R13: u8 = 13;
 const R14: u8 = 14;
 const R15: u8 = 15;
+
+/// Runtime-state slot used to park rsp across helper calls (alignment).
+/// Distinct from PROBE_SP/PROBE2_SP so probes stay meaningful if revived.
+const PARK_SP: u32 = 296; // = rtoff::PROBE2_SP
 
 // Condition codes for Jcc rel32 (0F 8x).
 const CC_B: u8 = 2; // unsigned below
@@ -74,7 +88,23 @@ struct Cx {
 
 pub fn entry_stub(e: &mut Emitter, program: &Program) {
     // The caller did `call code_base`; the hardware-pushed return address
-    // is the return-stack sentinel. Tail-jump into the entry word.
+    // occupies the top slot of the return-stack region. Push the engine's
+    // SENTINEL (-1) on top of it — `R@` at main level must read -1, and
+    // popping it must raise `return stack underflow` exactly like the
+    // engine. The entry word's trailing Ret is emitted as `add rsp,8; ret`
+    // (see emit_inst) to skip the sentinel and return to the trampoline.
+    e.u8(0x48); // sub rsp, 8
+    e.u8(0x83);
+    e.u8(0xEC);
+    e.u8(0x08);
+    e.u8(0x48); // mov qword [rsp], -1
+    e.u8(0xC7);
+    e.u8(0x04);
+    e.u8(0x24);
+    e.u8(0xFF); // imm32 -1
+    e.u8(0xFF);
+    e.u8(0xFF);
+    e.u8(0xFF);
     jmp_label(e, program.entry as u32);
 }
 
@@ -195,26 +225,32 @@ fn emit_inst(
         Inst::Drop => {
             dpop_rax(e, d);
         }
+        // need_ds pops the cells (r15 -= N); the values still live in
+        // memory at [r15 + 0 .. r15 + N). Read, shuffle in place, and
+        // restore the depth.
         Inst::Swap => {
-            need_ds(e, d, 16);
-            load_disp8_r15(e, RAX, -8);
-            load_disp8_r15(e, RDX, -16);
-            store_disp8_r15(e, -8, RDX);
-            store_disp8_r15(e, -16, RAX);
+            need_ds(e, d, 16); // ( a b -- ) a at 0, b at 8
+            load_disp8_r15(e, RAX, 0); // a
+            load_disp8_r15(e, RDX, 8); // b
+            store_disp8_r15(e, 0, RDX); // b
+            store_disp8_r15(e, 8, RAX); // a ( -- b a )
+            add_imm8(e, R15, 16);
         }
         Inst::Over => {
-            need_ds(e, d, 16);
-            load_disp8_r15(e, RAX, -16);
-            dpush_reg(e, RAX, d);
+            need_ds(e, d, 16); // a at 0, b at 8
+            load_disp8_r15(e, RAX, 0); // a
+            add_imm8(e, R15, 16); // restore a b
+            dpush_reg(e, RAX, d); // ( -- a b a )
         }
         Inst::Rot => {
-            need_ds(e, d, 24);
-            load_disp8_r15(e, RAX, -24);
-            load_disp8_r15(e, RCX, -16);
-            load_disp8_r15(e, RDX, -8);
-            store_disp8_r15(e, -24, RCX);
-            store_disp8_r15(e, -16, RDX);
-            store_disp8_r15(e, -8, RAX);
+            need_ds(e, d, 24); // a 0, b 8, c 16
+            load_disp8_r15(e, RAX, 0); // a
+            load_disp8_r15(e, RCX, 8); // b
+            load_disp8_r15(e, RDX, 16); // c
+            store_disp8_r15(e, 0, RCX); // b
+            store_disp8_r15(e, 8, RDX); // c
+            store_disp8_r15(e, 16, RAX); // a ( -- b c a )
+            add_imm8(e, R15, 24);
         }
         Inst::ToR => {
             dpop_rax(e, d);
@@ -256,11 +292,15 @@ fn emit_inst(
         }
         Inst::Div | Inst::Mod => {
             // Engine order: pop b, zero check, pop a, then divide.
+            // NOTE: dpop_rax's underflow check loads DS_BASE into RCX, so the
+            // divisor must be re-loaded into RCX AFTER the second pop (it
+            // clobbers RCX) — keep the divisor in the memory cell it was
+            // popped into and reload it just before the idiv.
             dpop_rax(e, d);
             mov_rr(e, RCX, RAX); // rcx = b
             test_rr(e, RCX, RCX);
             jcc_label(e, CC_E, d.div0);
-            dpop_rax(e, d); // rax = a
+            dpop_rax(e, d); // rax = a (RCX clobbered with DS_BASE by the check)
             let idiv = e.label();
             let done = e.label();
             mov_reg_imm(e, RDX, i64::MIN);
@@ -276,6 +316,7 @@ fn emit_inst(
             }
             jmp_label(e, done);
             e.bind(idiv);
+            load_disp8_r15(e, RCX, 8); // rcx = b (re-load after RCX clobber)
             e.u8(0x48);
             e.u8(0x99); // cqo
             idiv_rcx(e);
@@ -319,7 +360,7 @@ fn emit_inst(
         Inst::Load64 => {
             dpop_rax(e, d);
             mov_rr(e, RSI, RAX);
-            mov_rr(e, RCX, R14);
+            mov_rcx_r14(e);
             sub_imm8(e, RCX, 8);
             cmp_rr(e, RAX, RCX);
             jcc_label(e, CC_A, d.mem); // unsigned: addr > ram_len-8
@@ -329,7 +370,7 @@ fn emit_inst(
         Inst::Load8 => {
             dpop_rax(e, d);
             mov_rr(e, RSI, RAX);
-            mov_rr(e, RCX, R14);
+            mov_rcx_r14(e);
             sub_imm8(e, RCX, 1);
             cmp_rr(e, RAX, RCX);
             jcc_label(e, CC_A, d.mem);
@@ -338,10 +379,10 @@ fn emit_inst(
         }
         Inst::Store64 => {
             dpop2(e, d);
-            load_disp8_r15(e, RCX, 0); // addr
-            load_disp8_r15(e, RAX, 8); // val
+            load_disp8_r15(e, RCX, 8); // addr (top)
+            load_disp8_r15(e, RAX, 0); // val (deep)
             mov_rr(e, RSI, RCX);
-            mov_rr(e, RDX, R14);
+            e.u8(0x4C); e.u8(0x89); e.u8(0xF2); // mov rdx, r14
             sub_imm8(e, RDX, 8);
             cmp_rr(e, RCX, RDX);
             jcc_label(e, CC_A, d.mem);
@@ -349,10 +390,10 @@ fn emit_inst(
         }
         Inst::Store8 => {
             dpop2(e, d);
-            load_disp8_r15(e, RCX, 0);
-            load_disp8_r15(e, RAX, 8);
+            load_disp8_r15(e, RCX, 8); // addr (top)
+            load_disp8_r15(e, RAX, 0); // val (deep)
             mov_rr(e, RSI, RCX);
-            mov_rr(e, RDX, R14);
+            e.u8(0x4C); e.u8(0x89); e.u8(0xF2); // mov rdx, r14
             sub_imm8(e, RDX, 1);
             cmp_rr(e, RCX, RDX);
             jcc_label(e, CC_A, d.mem);
@@ -365,7 +406,16 @@ fn emit_inst(
             call_label(e, *callee as u32);
         }
         Inst::Ret => {
-            e.u8(0xC3);
+            if w == 0 && pc + 1 == body.len() {
+                // Entry word's trailing Ret: skip the -1 sentinel pushed by
+                // the entry stub, then return to the trampoline through the
+                // hardware return address beneath it.
+                e.u8(0x48); // add rsp, 8
+                e.u8(0x83);
+                e.u8(0xC4);
+                e.u8(0x08);
+            }
+            e.u8(0xC3); // ret
         }
         Inst::Branch(o) => {
             let t = branch_target(pc, *o, body);
@@ -568,7 +618,9 @@ fn dpush_reg(e: &mut Emitter, reg: u8, d: &Dies) {
 /// the region top. The region top is `RS_BASE + RETURN_STACK_BYTES`.
 fn rs_pop_check(e: &mut Emitter, d: &Dies) {
     load_rtfield(e, RCX, rtoff::RS_BASE);
-    add_imm32(e, RCX, limits::RETURN_STACK_BYTES as i32);
+    // The topmost 8 bytes hold the trampoline's return address; popping
+    // down to it means the -1 sentinel is gone -> return stack underflow.
+    add_imm32(e, RCX, limits::RETURN_STACK_BYTES as i32 - 8);
     cmp_rr(e, 4, RCX); // cmp rsp, rcx
     jcc_label(e, CC_AE, d.rs_under);
 }
@@ -616,18 +668,14 @@ fn arg1_val(e: &mut Emitter, cx: &Cx, reg: u8) {
 /// reserving the Win64 shadow space. r12-r15 survive (callee-saved);
 /// rax/rcx/rdx/rsi/rdi/r8-r11 do not (caller-saved).
 fn call_helper(e: &mut Emitter, cx: &Cx, slot: u32) {
-    // TEMPORARY DEBUG PROBE: mov [r12 + PROBE2_SP], rsp
-    e.u8(0x49); // REX.W + B(r12)
-    e.u8(0x89); // mov
-    e.u8(0xA4); // modrm(10, rsp(4), 100) + SIB
-    e.u8(0x24);
-    e.bytes(&rtoff::PROBE2_SP.to_le_bytes());
-    // rsp is parked in rbx: callee-saved in SysV and Win64, so the helper
-    // preserves it, and never otherwise used by the generated code (rax
-    // would be clobbered by the call itself).
-    e.u8(0x48); // mov rbx, rsp
+    // rsp is parked in the runtime state (r12-relative): r12 is not
+    // clobbered by the call sequence below (r12 is callee-saved, and the
+    // `and rsp,-16` + `call` + `mov rsp,[r12+..]` sequence never changes it).
+    e.u8(0x49); // REX.W+B: mov [r12 + PARK], rsp
     e.u8(0x89);
-    e.u8(0xDC);
+    e.u8(0xA4); // modrm(10, rsp, SIB)
+    e.u8(0x24);
+    e.bytes(&PARK_SP.to_le_bytes());
     and_rsp_neg16(e);
     if cx.win {
         sub_imm8(e, 4, 32); // shadow space
@@ -638,9 +686,11 @@ fn call_helper(e: &mut Emitter, cx: &Cx, slot: u32) {
     e.u8(0x94);
     e.u8(0x24);
     e.bytes(&((slot as u32) * 8).to_le_bytes());
-    e.u8(0x48); // mov rsp, rbx
+    e.u8(0x49); // REX.W+B: mov rsp, [r12 + PARK]
     e.u8(0x8B);
-    e.u8(0xE3);
+    e.u8(0xA4); // modrm(10, rsp, SIB)
+    e.u8(0x24);
+    e.bytes(&PARK_SP.to_le_bytes());
 }
 
 // ---------------------------------------------------------------------------
@@ -730,37 +780,43 @@ fn store_rtfield_scratch(e: &mut Emitter, i: usize, reg: u8) {
     e.bytes(&off.to_le_bytes());
 }
 
-/// mov rcx, [r13 + rax]  (index=rax, base=r13)
+/// mov reg, [r13 + index]  (base=r13 via REX.B, index any gp reg).
+/// mod=01 + disp8 0: with mod=00 a SIB base of 101 means "no base,
+/// disp32" — r13 as a base requires the disp8 form.
 fn load_index_r13(e: &mut Emitter, reg: u8, index: u8) {
     e.u8(rex(true, reg >= 8, index >= 8, true));
     e.u8(0x8B);
-    e.u8(modrm(0b00, reg, 0b100));
-    e.u8((index & 7) << 3 | 5); // SIB: base = r13 (REX.B), no scale
+    e.u8(modrm(0b01, reg, 0b100));
+    e.u8((index & 7) << 3 | R13_IDX); // SIB: scale=0, index, base=r13
+    e.u8(0); // disp8 0 (forced by the r13-base encoding)
 }
 
-/// movzx ecx, byte [r13 + rax]
+/// movzx ecx, byte [r13 + rax]  (mod=01 + disp8 0, see load_index_r13)
 fn movzx_index_r13_rcx(e: &mut Emitter) {
     e.u8(rex(false, false, false, true));
     e.u8(0x0F);
     e.u8(0xB6);
-    e.u8(modrm(0b00, RCX, 0b100));
-    e.u8(5); // SIB: index=rax, base=r13
+    e.u8(modrm(0b01, RCX, 0b100));
+    e.u8(RAX << 3 | R13_IDX); // SIB: index=rax, base=r13
+    e.u8(0);
 }
 
-/// mov [r13 + rcx], rax
+/// mov [r13 + index], rax  (mod=01 + disp8 0, see load_index_r13)
 fn store_index_r13_rax(e: &mut Emitter, index: u8) {
     e.u8(rex(true, false, index >= 8, true));
     e.u8(0x89);
-    e.u8(modrm(0b00, RAX, 0b100));
-    e.u8((index & 7) << 3 | 5);
+    e.u8(modrm(0b01, RAX, 0b100));
+    e.u8((index & 7) << 3 | R13_IDX); // SIB: scale=0, index, base=r13
+    e.u8(0);
 }
 
-/// mov [r13 + rcx], al
+/// mov [r13 + index], al  (mod=01 + disp8 0, see load_index_r13)
 fn store_index_r13_al(e: &mut Emitter, index: u8) {
     e.u8(rex(false, false, index >= 8, true));
     e.u8(0x88);
-    e.u8(modrm(0b00, RAX, 0b100));
-    e.u8((index & 7) << 3 | 5);
+    e.u8(modrm(0b01, RAX, 0b100));
+    e.u8((index & 7) << 3 | R13_IDX); // SIB: scale=0, index, base=r13
+    e.u8(0);
 }
 
 /// lea rax, [r13 + rsi]
@@ -794,12 +850,12 @@ fn alu_rr(e: &mut Emitter, op: u8, dst: u8, src: u8) {
     e.u8(rr(dst, src));
 }
 
-/// imul r64, r/m64 (0F AF /r) — here imul dst, src (reg,reg)
+/// imul dst, src (0F AF /r: DEST in reg field, src in r/m)
 fn imul_rr(e: &mut Emitter, dst: u8, src: u8) {
     e.u8(rex2(true, dst, src));
     e.u8(0x0F);
     e.u8(0xAF);
-    e.u8(rr(dst, src));
+    e.u8(modrm(0b11, dst, src));
 }
 
 fn xor_rr(e: &mut Emitter, dst: u8, src: u8) {
@@ -873,6 +929,14 @@ fn cmp_reg_m1(e: &mut Emitter, reg: u8) {
 
 fn cmp_rcx_m1(e: &mut Emitter) {
     cmp_reg_m1(e, RCX);
+}
+
+/// mov rcx, r14 (ram_len into rcx). REX=4C (W + R), opcode 89 (mov r/m <- reg),
+/// modrm = mod(11) reg(r14&7=6=110b) rm(rcx=1=001b) = 0b11_110_001 = 0xF1.
+fn mov_rcx_r14(e: &mut Emitter) {
+    e.u8(0x4C);
+    e.u8(0x89);
+    e.u8(0xF1);
 }
 
 fn shift_cl(e: &mut Emitter, ext: u8) {

@@ -179,28 +179,45 @@ pub unsafe fn trampoline(
     let rt: usize = rt as usize;
     let ram: usize = ram as usize;
     let ds: usize = ds as usize;
+    // Operand-collision-proof: with several `in(reg)` operands the compiler
+    // may bind an operand to a register that an earlier instruction in this
+    // block overwrites (it bit us twice: rsp received `rt`, r13 received
+    // `rt`). The robust shape: ONE pointer operand, everything else loaded
+    // from memory after the single (self-safe) `mov r12, {p}` — if `p` is
+    // bound to r12 the mov degenerates to a no-op, otherwise it is a plain
+    // read-then-write. `call rax` pushes the sentinel return address at
+    // rs_limit-8; the entry word's final Ret pops it back here.
+    #[repr(C)]
+    struct Params {
+        code: u64,
+        ram: u64,
+        ram_len: u64,
+        ds: u64,
+        rs_limit: u64,
+        rt: u64,
+    }
+    let p = Params {
+        code: code as u64,
+        ram: ram as u64,
+        ram_len,
+        ds: ds as u64,
+        rs_limit: rs_limit as u64,
+        rt: rt as u64,
+    };
     std::arch::asm!(
-        "mov r12, {rt}",
-        "mov rax, rsp",
-        "mov [r12 + {ssp}], rax",
-        "mov r13, {ram}",
-        "mov r14, {len}",
-        "mov r15, {ds}",
-        "mov rsp, {rs}",
-        "mov [r12 + {probe}], rsp",
-        "mov rax, {code}",
+        "mov r12, {p}",
+        "mov rax, [r12 + 0]",      // code
+        "mov r13, [r12 + 8]",      // ram base
+        "mov r14, [r12 + 16]",     // ram_len
+        "mov r15, [r12 + 24]",     // ds
+        "mov r10, [r12 + 32]",     // rs_limit (r10: ordinary scratch)
+        "mov r12, [r12 + 40]",     // rt
+        "mov [r12 + {ssp}], rsp",  // park caller rsp
+        "mov rsp, r10",
         "call rax",
-        "mov rax, 48879",            // 0xBEEF
-        "mov [r12 + {probe}], rax",  // epilogue marker
         "mov rsp, [r12 + {ssp}]",
-        rt = in(reg) rt,
-        ram = in(reg) ram,
-        len = in(reg) ram_len,
-        ds = in(reg) ds,
-        rs = in(reg) rs_limit,
-        code = in(reg) code,
+        p = in(reg) &p,
         ssp = const codegen::rtoff::SAVED_SP,
-        probe = const codegen::rtoff::PROBE_SP,
         out("rax") _, out("rcx") _, out("rdx") _,
         out("rsi") _, out("rdi") _,
         out("r8") _, out("r9") _, out("r10") _, out("r11") _,

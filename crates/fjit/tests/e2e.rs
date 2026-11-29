@@ -81,8 +81,9 @@ fn wrapping_arithmetic() {
 
 #[test]
 fn fib_loop() {
+    // OVER duplicates the current fib seed, TUCK evolves ( a b -- b a+b ).
     check(
-        ": FIB ( n -- f ) 0 1 ROT 0 DO ROT DUP . ROT + LOOP 2DROP ; \
+        ": FIB ( n -- ) 0 1 ROT 0 DO OVER . TUCK + LOOP 2DROP ; \
          10 FIB CR",
     );
 }
