@@ -1,0 +1,15 @@
+# Rust build artifacts
+/target
+**/target
+
+# Compiled Forth bytecode (build outputs)
+*.fry
+*.fbc
+
+# Editor / OS noise
+*.swp
+.DS_Store
+
+# Scratch
+/scratch/
+/out/
