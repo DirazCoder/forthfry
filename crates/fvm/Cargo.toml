@@ -1,0 +1,8 @@
+[package]
+name = "fvm"
+version.workspace = true
+edition.workspace = true
+description = "fc bytecode compiler + frun bytecode VM"
+
+[dependencies]
+forth-core = { path = "../forth-core" }

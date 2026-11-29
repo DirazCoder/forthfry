@@ -1,0 +1,8 @@
+[package]
+name = "finterp"
+version.workspace = true
+edition.workspace = true
+description = "Reference control-group interpreter (unoptimized) + REPL"
+
+[dependencies]
+forth-core = { path = "../forth-core" }
