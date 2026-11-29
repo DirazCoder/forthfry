@@ -1,0 +1,7 @@
+[package]
+name = "forth-core"
+version.workspace = true
+edition.workspace = true
+description = "Front end, dictionary, IR, optimizer, engine, prelude, bytecode"
+
+[dependencies]
